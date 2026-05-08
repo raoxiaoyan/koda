@@ -1,0 +1,76 @@
+# internal/builder/Dockerfile.test
+
+# ==========================================
+# 1. Declare the prebuilt test-assets image
+# ==========================================
+ARG KONG_BASE_IMAGE
+ARG KONG_TEST_ASSETS_IMAGE
+
+# ==========================================
+# 2. Runtime base: the official Gateway image
+# ==========================================
+FROM ${KONG_TEST_ASSETS_IMAGE} AS assets_image
+FROM ${KONG_BASE_IMAGE}
+
+USER root
+
+# Reuse Kong/Pongo's test dependency installation flow to avoid maintaining individual rocks by hand.
+COPY --from=assets_image --chown=kong:kong /kong /kong
+
+ARG KONG_LIBRARY_PREFIX=/usr/local/kong
+ENV KONG_LIBRARY_PREFIX=${KONG_LIBRARY_PREFIX}
+ENV LUAROCKS_CRYPTO_DIR=${KONG_LIBRARY_PREFIX}
+ENV LUAROCKS_OPENSSL_DIR=${KONG_LIBRARY_PREFIX}
+ENV LUAROCKS_OPTS="CRYPTO_DIR=${LUAROCKS_CRYPTO_DIR} OPENSSL_DIR=${LUAROCKS_OPENSSL_DIR}"
+
+ARG LUAROCKS_VERSION=3.12.1
+
+RUN set -ex \
+    && if grep -q -i -E 'debian|ubuntu' /etc/os-release 2>/dev/null; then \
+           apt-get update && apt-get install -y zip unzip make curl wget git build-essential pkg-config libssl-dev zlib1g-dev \
+           && RT_DIR=/usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH) ; \
+       elif grep -q -i -E 'rhel|centos|almalinux|rocky' /etc/os-release 2>/dev/null; then \
+           (microdnf install -y zip unzip make curl wget git gcc gcc-c++ pkgconf-pkg-config openssl-devel zlib-devel || yum install -y zip unzip make curl wget git gcc gcc-c++ pkgconfig openssl-devel zlib-devel) \
+           && RT_DIR=/usr/lib64 ; \
+       elif [ -f /etc/alpine-release ]; then \
+           apk update && apk add --no-cache zip unzip make curl wget git build-base pkgconfig openssl-dev zlib-dev \
+           && RT_DIR=/lib ; \
+       fi \
+    && build_version="$(luarocks --version | awk 'NR==1 { gsub(/\./, "", $2); print $2 }')" \
+    && luarocks_version="$(echo "${LUAROCKS_VERSION}" | awk 'BEGIN { FS="." } { printf("%d%d%d\n", $1, $2, $3) }')" \
+    && rm -rf /var/cache/luarocks \
+    && if [ "${build_version:-0}" -lt "${luarocks_version}" ]; then \
+           build_dir=/tmp/luarocks-build ; \
+           mkdir -p "${build_dir}" ; \
+           cd "${build_dir}" ; \
+           curl -LO "https://luarocks.org/manifests/hisham/luarocks-${LUAROCKS_VERSION}-1.src.rock" ; \
+           luarocks install "luarocks-${LUAROCKS_VERSION}-1.src.rock" ; \
+           cd / ; \
+           rm -rf "${build_dir}" ; \
+       fi \
+    && if ! command -v cargo >/dev/null 2>&1; then \
+           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path ; \
+       fi \
+    && export PATH="$PATH:$HOME/.cargo/bin" \
+    && rustup toolchain install stable \
+    && rustup default stable \
+    && cd /kong \
+    && git config --global url.https://github.com/.insteadOf git://github.com/ \
+    && LUAJIT=$(find /usr/local/openresty -name luajit -type f 2>/dev/null | head -1) \
+    && LUAROCKS=$(find /usr/local/lib/luarocks/rocks-5.1/luarocks -name luarocks -path "*/bin/luarocks" -type f 2>/dev/null | head -1) \
+    && LUA_PATH="/usr/local/share/lua/5.1/?.lua;/usr/local/share/lua/5.1/?/init.lua;./?.lua" \
+    && $LUAJIT -e "package.path='$LUA_PATH'" "$LUAROCKS" install busted RT_LIBDIR=$RT_DIR \
+        --only-server=https://raw.githubusercontent.com/rocks-moonscript-org/moonrocks-mirror/daab2726276e3282dc347b89a42a5107c3500567 \
+    && $LUAJIT -e "package.path='$LUA_PATH'" "$LUAROCKS" install https://luarocks.org/manifests/khvzak/luarocks-build-rust-mlua-0.2.7-1.src.rock \
+    && $LUAJIT -e "package.path='$LUA_PATH'" "$LUAROCKS" install https://luarocks.org/manifests/oowl/lua-reqwest-0.1.4-1.rockspec
+
+# Keep the Kong test entrypoint provided by test-assets.
+RUN chmod +x /kong/bin/busted
+
+# Keep the environment variables in the final form derived earlier.
+ENV LUA_PATH="/custom-plugin/?.lua;/custom-plugin/?/init.lua;/kong/?.lua;/kong/?/init.lua;/usr/local/share/lua/5.1/?.lua;/usr/local/share/lua/5.1/?/init.lua;/usr/local/share/lua/5.1/?.ljbc;/usr/local/share/lua/5.1/?/init.ljbc;/usr/local/openresty/lualib/?.lua;/usr/local/openresty/lualib/?/init.lua;;"
+ENV LUA_CPATH="/custom-plugin/?.so;/usr/local/lib/lua/5.1/?.so;/usr/local/openresty/lualib/?.so;;"
+ENV PATH="/kong/bin:/usr/local/openresty/bin:/usr/local/openresty/luajit/bin:${PATH}"
+
+USER kong
+WORKDIR /kong

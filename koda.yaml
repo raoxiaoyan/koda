@@ -1,0 +1,62 @@
+# koda.yaml — example project configuration
+# Place this file in your Kong plugin project root directory.
+version: "2.0"
+project: "my-kong-plugin"
+
+# -- Koda path configuration ------------------------------------
+# Priority: CLI flags > environment variables > koda.yaml > auto-detection
+
+# Plugin project directory (equivalent to the -C flag or KODA_PROJECT environment variable)
+# koda_project: "/path/to/my-kong-plugin"
+
+# koda versions/ directory path (equivalent to the KODA_VERSIONS_DIR environment variable)
+# koda_versions_dir: "/path/to/koda/versions"
+
+gateway:
+  version: "3.9.1.0"
+  edition: "enterprise"
+
+  # Kong EE license: choose one of the three options below.
+  # Option 1: inline JSON (good for local development)
+  # license_data: '{ "license": { ... } }'
+  #
+  # Option 2: file path (good for team sharing; do not commit the file to git)
+  license_path: "./license.json"
+  #
+  # Option 3: environment variable (good for CI; highest priority)
+  # export KONG_LICENSE_DATA='{ "license": { ... } }'
+
+compatibility:
+  min_version: "2.8.0"
+
+matrix:
+  concurrency: 4
+  continue_on_failure: true
+  db_strategies:
+    - postgres
+
+plugins:
+  - name: "my-plugin"
+    type: "lua"
+    path: "."
+
+services:
+  postgres: true
+  redis: false
+
+kong_config:
+  env:
+    KONG_LOG_LEVEL: "debug"
+    KONG_ANONYMOUS_REPORTS: "off"
+
+test:
+  spec_dir: "spec"
+  timeout: "300s"
+
+runtime:
+  health_timeout: "120s"
+
+output:
+  format: "pretty"
+  junit_path: "test-results/junit.xml"
+  show_error_log: true

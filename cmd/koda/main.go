@@ -1,0 +1,819 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/docker/docker/api/types/image"
+	dockerclient "github.com/docker/docker/client"
+	"github.com/spf13/cobra"
+
+	"github.com/kong/koda/internal/builder"
+	"github.com/kong/koda/internal/config"
+	"github.com/kong/koda/internal/log"
+	"github.com/kong/koda/internal/runtime"
+	"github.com/kong/koda/internal/versions"
+)
+
+// ── Global flags ────────────────────────────────────────────────────────────
+
+var (
+	flagKongVersion string
+	flagEdition     string
+	flagProject     string
+	flagVerbose     bool
+	flagNoColor     bool
+)
+
+func main() {
+	root := &cobra.Command{
+		Use:   "koda",
+		Short: "Kong Plugin Development Workbench",
+		Long: `Koda is a modern replacement for kong-pongo.
+
+It fixes all known pongo issues and adds multi-language plugin support,
+concurrent matrix testing, and a first-class developer experience.`,
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		PersistentPreRun: func(cmd *cobra.Command, _ []string) {
+			log.Init(flagVerbose, flagNoColor)
+		},
+	}
+
+	root.PersistentFlags().StringVar(&flagKongVersion, "kong-version", "", "Kong version (3.7.1 / 3.7.x / latest)")
+	root.PersistentFlags().StringVar(&flagEdition, "edition", "", "Kong edition: oss or enterprise")
+	root.PersistentFlags().StringVarP(&flagProject, "project", "C", "", "Plugin project directory (default: $KODA_PROJECT or CWD)")
+	root.PersistentFlags().BoolVarP(&flagVerbose, "verbose", "v", false, "Verbose output (charmbracelet/log debug level)")
+	root.PersistentFlags().BoolVar(&flagNoColor, "no-color", false, "Disable ANSI colour output")
+
+	root.AddCommand(
+		newUpCmd(),
+		newRunCmd(),
+		newDownCmd(),
+		newShellCmd(),
+		newTailCmd(),
+		newMatrixCmd(),
+		newDoctorCmd(),
+		newBuildCmd(),
+		newInitCmd(),
+		newVersionCmd(),
+	)
+
+	if err := root.Execute(); err != nil {
+		log.Errorf("%v", err)
+		os.Exit(1)
+	}
+}
+
+// ── Shared setup ────────────────────────────────────────────────────────────
+
+type env struct {
+	cli         *dockerclient.Client
+	cfg         *config.ProjectConfig
+	registry    *versions.Registry
+	projectPath string
+	versionsDir string
+}
+
+func setup() (*env, error) {
+	// Resolve project path: CLI -C > env KODA_PROJECT > CWD
+	// (koda.yaml koda_project applied after config load)
+	var err error
+	projectPath := flagProject
+	if projectPath == "" {
+		projectPath = os.Getenv("KODA_PROJECT")
+	}
+	if projectPath == "" {
+		projectPath, err = os.Getwd()
+		if err != nil {
+			return nil, err
+		}
+	}
+	projectPath, err = filepath.Abs(projectPath)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := os.Stat(projectPath); err != nil {
+		return nil, fmt.Errorf("project directory %q not found: %w", projectPath, err)
+	}
+
+	// Load config
+	cfg, err := config.Load(projectPath)
+	if err != nil {
+		return nil, fmt.Errorf("loading config: %w", err)
+	}
+
+	// koda.yaml koda_project: lowest priority, only if no flag or env
+	if flagProject == "" && os.Getenv("KODA_PROJECT") == "" && cfg.KodaProject != "" {
+		if p, err := filepath.Abs(cfg.KodaProject); err == nil {
+			if _, err := os.Stat(p); err == nil {
+				projectPath = p
+			} else {
+				log.Warnf("koda.yaml koda_project %q not found, using %s", cfg.KodaProject, projectPath)
+			}
+		}
+	}
+	log.Debugf("Project: %s", projectPath)
+
+	config.ApplyFlags(cfg, flagKongVersion, flagEdition, 0)
+
+	// Resolve versions dir: env KODA_VERSIONS_DIR > koda.yaml koda_versions_dir > auto-detect
+	versionsDir := os.Getenv("KODA_VERSIONS_DIR")
+	if versionsDir == "" && cfg.KodaVersionsDir != "" {
+		versionsDir = cfg.KodaVersionsDir
+		log.Debugf("Versions dir from koda.yaml: %s", versionsDir)
+	}
+	if versionsDir == "" {
+		versionsDir, err = findVersionsDir(projectPath)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	registry, err := versions.LoadRegistry(versionsDir)
+	if err != nil {
+		return nil, fmt.Errorf("loading version registry from %s: %w", versionsDir, err)
+	}
+
+	cli, err := runtime.NewDockerClient()
+	if err != nil {
+		return nil, err
+	}
+
+	return &env{cli: cli, cfg: cfg, registry: registry, projectPath: projectPath, versionsDir: versionsDir}, nil
+}
+
+func (e *env) resolveVersion() (*versions.KongVersion, error) {
+	return e.registry.Resolve(e.cfg.Gateway.Version)
+}
+
+func (e *env) makeNS(kv *versions.KongVersion) runtime.Namespace {
+	return runtime.NewNamespace(e.projectPath, kv.Version)
+}
+
+func (e *env) makeEnv(kv *versions.KongVersion) (*runtime.Environment, error) {
+	return runtime.NewEnvironment(e.cli, e.makeNS(kv), kv, e.cfg, e.versionsDir)
+}
+
+func findVersionsDir(start string) (string, error) {
+	if dir := os.Getenv("KODA_VERSIONS_DIR"); dir != "" {
+		return dir, nil
+	}
+	dir := start
+	for {
+		candidate := filepath.Join(dir, "versions")
+		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+			return candidate, nil
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	exe, err := os.Executable()
+	if err == nil {
+		candidate := filepath.Join(filepath.Dir(exe), "versions")
+		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("cannot find versions/ directory. Set KODA_VERSIONS_DIR or run from koda source root")
+}
+
+func sigctx() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		c := make(chan os.Signal, 1)
+		signal.Notify(c, os.Interrupt, syscall.SIGTERM)
+		<-c
+		cancel()
+	}()
+	return ctx, cancel
+}
+
+// ── koda up ─────────────────────────────────────────────────────────────────
+
+func newUpCmd() *cobra.Command {
+	var uid int
+	var rebuild bool
+
+	cmd := &cobra.Command{
+		Use:   "up",
+		Short: "Start the test environment (postgres, network, test image build/pull)",
+		Long: `Start the Kong test environment.
+
+On first run, builds the test image (Kong + busted) and caches it locally.
+Use --rebuild to force a rebuild — this also exports the Dockerfile to
+versions/{version}/Dockerfile.test so you can customize it per Kong version.`,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			e, err := setup()
+			if err != nil {
+				return err
+			}
+			if uid > 0 {
+				e.cfg.Runtime.UID = uid
+			}
+			kv, err := e.resolveVersion()
+			if err != nil {
+				return err
+			}
+			env, err := e.makeEnv(kv)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := sigctx()
+			defer cancel()
+			if err := env.Up(ctx, e.projectPath, rebuild); err != nil {
+				log.ClassifyError(err)
+				return err
+			}
+			return nil
+		},
+	}
+	cmd.Flags().IntVar(&uid, "uid", 0, "Override host UID for volume ownership (auto-detected by default)")
+	cmd.Flags().BoolVar(&rebuild, "rebuild", false,
+		"Force rebuild test image; exports Dockerfile to versions/{version}/Dockerfile.test for customization")
+	return cmd
+}
+
+// ── koda run ─────────────────────────────────────────────────────────────────
+
+func newRunCmd() *cobra.Command {
+	var autoUp bool
+	cmd := &cobra.Command{
+		Use:   "run [-- busted-args...]",
+		Short: "Run plugin tests (busted via resty) inside the Kong container",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			e, err := setup()
+			if err != nil {
+				return err
+			}
+			kv, err := e.resolveVersion()
+			if err != nil {
+				return err
+			}
+			env, err := e.makeEnv(kv)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := sigctx()
+			defer cancel()
+
+			if autoUp {
+				if err := env.Up(ctx, e.projectPath, false); err != nil {
+					log.ClassifyError(err)
+					return err
+				}
+			}
+
+			bustedArgs := args
+			if cmd.ArgsLenAtDash() >= 0 {
+				bustedArgs = args[cmd.ArgsLenAtDash():]
+			}
+
+			if err := env.RunTests(ctx, e.projectPath, bustedArgs); err != nil {
+				log.ClassifyError(err)
+				return err
+			}
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&autoUp, "auto-up", true, "Automatically start environment if not running")
+	return cmd
+}
+
+// ── koda down ────────────────────────────────────────────────────────────────
+
+func newDownCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "down",
+		Short: "Stop and remove all containers and networks",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			e, err := setup()
+			if err != nil {
+				return err
+			}
+			kv, err := e.resolveVersion()
+			if err != nil {
+				return err
+			}
+			env, err := e.makeEnv(kv)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := sigctx()
+			defer cancel()
+			return env.Down(ctx)
+		},
+	}
+}
+
+// ── koda shell / exec ────────────────────────────────────────────────────────
+
+func newShellCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:     "exec",
+		Aliases: []string{"shell"},
+		Short:   "Open an interactive bash shell inside the Kong container",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			e, err := setup()
+			if err != nil {
+				return err
+			}
+			kv, err := e.resolveVersion()
+			if err != nil {
+				return err
+			}
+			env, err := e.makeEnv(kv)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := sigctx()
+			defer cancel()
+			return env.Shell(ctx, e.projectPath)
+		},
+	}
+}
+
+// ── koda tail ────────────────────────────────────────────────────────────────
+
+const defaultTailFile = "/kong/servroot/logs/error.log"
+
+func newTailCmd() *cobra.Command {
+	var lines int
+	var follow bool
+	var service string
+	var filePath string
+
+	cmd := &cobra.Command{
+		Use:   "tail [file-or-dir-or-glob]",
+		Short: "Show Kong error.log or another file, directory, or glob through a temporary Kong helper container",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			e, err := setup()
+			if err != nil {
+				return err
+			}
+			kv, err := e.resolveVersion()
+			if err != nil {
+				return err
+			}
+			env, err := e.makeEnv(kv)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := sigctx()
+			defer cancel()
+
+			if !cmd.Flags().Changed("lines") && e.cfg.Output.ErrorLogTail > 0 {
+				lines = e.cfg.Output.ErrorLogTail
+			}
+
+			if service != "" {
+				log.Warnf("--service is ignored; koda tail always uses a temporary Kong helper container")
+			}
+
+			if len(args) == 1 {
+				if cmd.Flags().Changed("file") {
+					return fmt.Errorf("specify the tail file either as a positional argument or with --file, not both")
+				}
+				filePath = args[0]
+			}
+
+			content, err := env.TailFile(ctx, e.projectPath, filePath, lines, follow)
+			if err != nil {
+				log.Warnf("Tail failed: %v", err)
+				log.Infof("Run 'koda run' first, or use 'koda tail -f' while tests are starting")
+				return nil
+			}
+
+			if !follow {
+				fmt.Print(content)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().IntVarP(&lines, "lines", "n", 50, "Number of log lines to show (0 = all)")
+	cmd.Flags().BoolVarP(&follow, "follow", "f", false, "Follow file output in real time")
+	cmd.Flags().StringVarP(&service, "service", "s", "", "Deprecated: ignored; tail always reads through a temporary Kong helper container")
+	cmd.Flags().StringVar(&filePath, "file", defaultTailFile, "Absolute file path, directory, or quoted glob pattern inside the container")
+	return cmd
+}
+
+// ── koda test --matrix ───────────────────────────────────────────────────────
+
+func newMatrixCmd() *cobra.Command {
+	matrix := &cobra.Command{
+		Use:   "test",
+		Short: "Run tests (use --matrix for concurrent multi-version testing)",
+	}
+
+	var matrixMode bool
+	var mode string
+
+	run := &cobra.Command{
+		Use:   "run [-- busted-args...]",
+		Short: "Run tests; add --matrix for concurrent multi-version matrix",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			e, err := setup()
+			if err != nil {
+				return err
+			}
+
+			bustedArgs := args
+			if cmd.ArgsLenAtDash() >= 0 {
+				bustedArgs = args[cmd.ArgsLenAtDash():]
+			}
+
+			if !matrixMode {
+				// Single version run
+				kv, err := e.resolveVersion()
+				if err != nil {
+					return err
+				}
+				env, err := e.makeEnv(kv)
+				if err != nil {
+					return err
+				}
+				ctx, cancel := sigctx()
+				defer cancel()
+				if err := env.Up(ctx, e.projectPath, false); err != nil {
+					log.ClassifyError(err)
+					return err
+				}
+				defer env.Down(context.Background()) //nolint:errcheck
+				return env.RunTests(ctx, e.projectPath, bustedArgs)
+			}
+
+			// Matrix run
+			var kvs []*versions.KongVersion
+			if len(e.cfg.Matrix.GatewayVersions) > 0 {
+				for _, v := range e.cfg.Matrix.GatewayVersions {
+					kv, err := e.registry.Resolve(v)
+					if err != nil {
+						return err
+					}
+					kvs = append(kvs, kv)
+				}
+			} else {
+				kvs = e.registry.InRange(e.cfg.Compatibility.MinVersion, e.cfg.Compatibility.MaxVersion)
+				if len(kvs) == 0 {
+					kvs = e.registry.All()
+				}
+			}
+
+			concurrency := e.cfg.Matrix.Concurrency
+			if concurrency <= 0 {
+				concurrency = 4
+			}
+
+			versionNames := make([]string, len(kvs))
+			for i, kv := range kvs {
+				versionNames[i] = kv.Version
+			}
+			log.Info("Matrix test",
+				"versions", strings.Join(versionNames, ", "),
+				"concurrency", concurrency,
+				"mode", mode)
+
+			ctx, cancel := sigctx()
+			defer cancel()
+
+			sem := make(chan struct{}, concurrency)
+			results := make([]log.MatrixResult, len(kvs))
+			var wg sync.WaitGroup
+
+			for i, kv := range kvs {
+				i, kv := i, kv
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					sem <- struct{}{}
+					defer func() { <-sem }()
+
+					start := time.Now()
+					res := log.MatrixResult{Version: kv.Version, DB: "postgres"}
+
+					env, err := e.makeEnv(kv)
+					if err != nil {
+						res.Err = err
+						results[i] = res
+						return
+					}
+					if err := env.Up(ctx, e.projectPath, false); err != nil {
+						res.Err = err
+						results[i] = res
+						return
+					}
+					defer env.Down(context.Background()) //nolint:errcheck
+
+					if err := env.RunTests(ctx, e.projectPath, bustedArgs); err != nil {
+						res.Err = err
+						res.Failed = 1
+					} else {
+						res.Passed = 1
+					}
+					res.Elapsed = time.Since(start)
+					results[i] = res
+				}()
+			}
+
+			wg.Wait()
+			log.PrintMatrixSummary(results)
+
+			for _, r := range results {
+				if r.Err != nil || r.Failed > 0 {
+					os.Exit(1)
+				}
+			}
+			return nil
+		},
+	}
+	run.Flags().BoolVar(&matrixMode, "matrix", false, "Run concurrently across all compatible Kong versions")
+	run.Flags().StringVar(&mode, "mode", "parallel", "parallel or serial")
+	matrix.AddCommand(run)
+	return matrix
+}
+
+// ── koda doctor ──────────────────────────────────────────────────────────────
+
+func newDoctorCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "doctor",
+		Short: "Check that your environment is correctly set up for Koda",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			log.Init(flagVerbose, flagNoColor)
+			log.Info("Running environment checks")
+			log.Divider()
+
+			allOK := true
+			e, setupErr := setup()
+
+			// 1. Docker
+			if setupErr == nil {
+				info, err := e.cli.Info(context.Background())
+				if err != nil {
+					log.Error("Docker daemon not reachable", "err", err)
+					allOK = false
+				} else {
+					host := os.Getenv("DOCKER_HOST")
+					if host == "" {
+						host = "/var/run/docker.sock"
+					}
+					log.Success("Docker daemon running", "server", info.ServerVersion, "socket", host)
+				}
+			} else {
+				log.Error("Docker daemon: could not connect", "err", setupErr)
+				allOK = false
+			}
+
+			// 2. UID
+			if setupErr == nil {
+				uid := runtime.ResolveUID(&e.cfg.Runtime)
+				log.Success("Host UID/GID detected", "uid", uid)
+			}
+
+			// 3. Version registry
+			if setupErr == nil {
+				all := e.registry.All()
+				vers := make([]string, len(all))
+				for i, kv := range all {
+					vers[i] = kv.Version
+				}
+				log.Success("Version registry loaded", "count", len(all), "versions", strings.Join(vers, ", "))
+			}
+
+			// 4. Kong license
+			if license := os.Getenv("KONG_LICENSE_DATA"); license != "" {
+				log.Success("KONG_LICENSE_DATA present", "bytes", len(license))
+			} else {
+				log.Warn("KONG_LICENSE_DATA not set (OSS mode only)")
+			}
+
+			// 5. Config file
+			if setupErr == nil {
+				configPath := config.ConfigPath(e.projectPath)
+				if config.ConfigExists(e.projectPath) {
+					log.Success("Config file found", "path", configPath)
+				} else {
+					log.Warn("No koda.yaml found — using defaults", "path", configPath)
+					log.Infof("Run 'koda init' to create one")
+				}
+				log.Info("Active config", "version", e.cfg.Gateway.Version, "edition", e.cfg.Gateway.Edition)
+			}
+
+			// 6. EE checks
+			if setupErr == nil && e.cfg.Gateway.Edition == "enterprise" {
+				kv, err := e.resolveVersion()
+				if err == nil {
+					eeImg := kv.ImageRef("enterprise")
+					if eeImg != ":" {
+						log.Success("EE image configured", "image", eeImg)
+					} else {
+						log.Error("EE image not configured", "version", kv.Version)
+						allOK = false
+					}
+				}
+				if os.Getenv("KONG_LICENSE_DATA") == "" {
+					log.Error("Enterprise edition selected but KONG_LICENSE_DATA is not set")
+					allOK = false
+				}
+			}
+
+			log.Divider()
+			if allOK {
+				log.Success("All checks passed — you're ready to run koda!")
+			} else {
+				log.Error("Some checks failed — see above for details")
+				return fmt.Errorf("doctor found issues")
+			}
+			return nil
+		},
+	}
+}
+
+// ── koda build ───────────────────────────────────────────────────────────────
+
+func newBuildCmd() *cobra.Command {
+	var noCache bool
+	var dockerfilePath string
+
+	cmd := &cobra.Command{
+		Use:   "build",
+		Short: "Build (or rebuild) the Kong test image (Kong + busted)",
+		Long: `Build the koda test image for the configured Kong version.
+
+The test image is built once and cached by Docker. Use this command to:
+  - Force a rebuild after changing the Dockerfile
+  - Use a custom Dockerfile with extra dependencies
+  - Rebuild after a Kong version update
+
+Examples:
+  koda build                                  # build with embedded Dockerfile
+  koda build --no-cache                       # force full rebuild
+  koda build --dockerfile ./my-Dockerfile     # use custom Dockerfile
+  koda build --kong-version 3.7.1             # build for a specific version`,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			e, err := setup()
+			if err != nil {
+				return err
+			}
+			kv, err := e.resolveVersion()
+			if err != nil {
+				return err
+			}
+			runtimeEnv, err := e.makeEnv(kv)
+			if err != nil {
+				return err
+			}
+
+			resolvedDockerfilePath := dockerfilePath
+			if resolvedDockerfilePath == "" {
+				resolvedDockerfilePath = runtimeEnv.ResolveDockerfile(false)
+			}
+
+			baseImg := kv.ImageRef(e.cfg.Gateway.Edition)
+			testAssetsImg := builder.TestAssetsImageTag(kv.Version)
+			testImg := builder.TestImageTag(baseImg)
+
+			log.Info("Building test image",
+				"base", baseImg,
+				"test", testImg,
+				"no-cache", noCache,
+			)
+
+			// Pull base image first
+			ctx, cancel := sigctx()
+			defer cancel()
+
+			log.Step("Pulling base image %s", baseImg)
+			if err := pullImageForBuild(ctx, e.cli, baseImg); err != nil {
+				return fmt.Errorf("pulling base image: %w", err)
+			}
+
+			// If image exists and no --no-cache, remove it first to force rebuild
+			if noCache && builder.ImageExists(ctx, e.cli, testImg) {
+				log.Step("Removing cached image %s (--no-cache)", testImg)
+				if _, err := e.cli.ImageRemove(ctx, testImg, image.RemoveOptions{Force: true}); err != nil {
+					log.Warnf("Could not remove %s: %v", testImg, err)
+				}
+			}
+
+			if err := builder.BuildTestImage(ctx, e.cli, baseImg, testAssetsImg, testImg, resolvedDockerfilePath, noCache); err != nil {
+				log.ClassifyError(err)
+				return err
+			}
+
+			log.Success("Test image ready", "image", testImg)
+			log.Infof("Run 'koda run' to execute tests with this image")
+			return nil
+		},
+	}
+
+	cmd.Flags().BoolVar(&noCache, "no-cache", false, "Force rebuild without using Docker layer cache")
+	cmd.Flags().StringVar(&dockerfilePath, "dockerfile", "", "Path to a custom Dockerfile (default: embedded Dockerfile.test)")
+	return cmd
+}
+
+func pullImageForBuild(ctx context.Context, cli *dockerclient.Client, ref string) error {
+	_, _, err := cli.ImageInspectWithRaw(ctx, ref)
+	if err == nil {
+		log.Debugf("Image %s found in local cache", ref)
+		return nil
+	}
+	reader, err := cli.ImagePull(ctx, ref, image.PullOptions{})
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	return log.StreamPullOutput(reader, ref)
+}
+
+func newInitCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "init",
+		Short: "Generate koda.yaml and test scaffolding in the current directory",
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			projectPath, _ := os.Getwd()
+			if flagProject != "" {
+				projectPath = flagProject
+			}
+			configPath := filepath.Join(projectPath, "koda.yaml")
+			if _, err := os.Stat(configPath); err == nil {
+				log.Warnf("koda.yaml already exists at %s — skipping", configPath)
+				return nil
+			}
+			content := `version: "2.0"
+project: "my-kong-plugin"
+
+gateway:
+  version: "3.9.0.0"
+  edition: "enterprise"
+  # license_path: "./license.json"
+
+services:
+  postgres: true
+
+plugins:
+  - name: "my-plugin"
+    type: "lua"
+    path: "."
+
+test:
+  spec_dir: "spec"
+
+output:
+  junit_path: "test-results/junit.xml"
+`
+			if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
+				return fmt.Errorf("writing koda.yaml: %w", err)
+			}
+			log.Success("Created %s", configPath)
+
+			// Add .koda/vendor to .gitignore
+			gitignorePath := filepath.Join(projectPath, ".gitignore")
+			if data, err := os.ReadFile(gitignorePath); err == nil {
+				if !strings.Contains(string(data), ".koda/vendor") {
+					f, err := os.OpenFile(gitignorePath, os.O_APPEND|os.O_WRONLY, 0644)
+					if err == nil {
+						fmt.Fprintln(f, "\n# koda vendor directory (busted + test deps)")
+						fmt.Fprintln(f, ".koda/vendor/")
+						f.Close()
+						log.Success("Added .koda/vendor/ to .gitignore")
+					}
+				}
+			}
+
+			// Create spec/ directory if missing
+			specDir := filepath.Join(projectPath, "spec")
+			if _, err := os.Stat(specDir); os.IsNotExist(err) {
+				os.MkdirAll(specDir, 0755) //nolint:errcheck
+				log.Success("Created spec/")
+			}
+			log.Infof("Run 'koda doctor' to verify your environment")
+			return nil
+		},
+	}
+}
+
+// ── koda version ─────────────────────────────────────────────────────────────
+
+func newVersionCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "version",
+		Short: "Print koda version",
+		Run: func(cmd *cobra.Command, _ []string) {
+			fmt.Println("koda v0.2.0-mvp")
+			fmt.Println("Kong Plugin Development Workbench")
+			fmt.Println("https://github.com/kong/koda")
+		},
+	}
+}
