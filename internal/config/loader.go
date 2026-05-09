@@ -64,12 +64,15 @@ func ConfigExists(projectRoot string) bool {
 
 // ApplyFlags overlays explicit CLI flag values onto a loaded config.
 // Only non-zero/non-empty values are applied to avoid zero-value overwrites.
-func ApplyFlags(cfg *ProjectConfig, version, edition string, uid int) {
+func ApplyFlags(cfg *ProjectConfig, version, edition, image string, uid int) {
 	if version != "" {
 		cfg.Gateway.Version = version
 	}
 	if edition != "" {
 		cfg.Gateway.Edition = edition
+	}
+	if image != "" {
+		cfg.Gateway.Image = image
 	}
 	if uid > 0 {
 		cfg.Runtime.UID = uid

@@ -1,0 +1,35 @@
+version: "3.9.0"
+assets_version: "3.9.1.0"
+
+images:
+  oss:
+    repository: "kong"
+    tag: "3.9.0"
+    platforms:
+      - "linux/amd64"
+      - "linux/arm64"
+
+dependencies:
+  postgres:
+    min_version: "13"
+    image: "postgres:13-alpine"
+
+env:
+  deprecated: []
+  renamed: []
+  required: []
+  defaults:
+    KONG_ANONYMOUS_REPORTS: "off"
+    KONG_VITALS: "off"
+
+features:
+  wasm: true
+  hybrid_mode: true
+  dbless: true
+  fips: true
+
+migrations:
+  bootstrap_required: true
+  bootstrap_cmd: ["kong", "migrations", "bootstrap"]
+  up_cmd: ["kong", "migrations", "up"]
+  finish_cmd: ["kong", "migrations", "finish"]

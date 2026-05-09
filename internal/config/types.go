@@ -29,7 +29,7 @@ type ProjectConfig struct {
 
 // GatewayConfig describes which Kong to run.
 type GatewayConfig struct {
-	// Version: 3.7.1 / 3.7.x / 3.x / latest / dev
+	// Version: 3.7.1 / 3.7.x / 3.x / latest / dev / dev-ee
 	Version string `yaml:"version" mapstructure:"version"`
 
 	// Edition: oss or enterprise
@@ -101,8 +101,19 @@ type CustomService struct {
 	Name        string             `yaml:"name"        mapstructure:"name"`
 	Image       string             `yaml:"image"       mapstructure:"image"`
 	Alias       string             `yaml:"alias"       mapstructure:"alias"`
+	Command     []string           `yaml:"command"     mapstructure:"command"`
+	Ports       []string           `yaml:"ports"       mapstructure:"ports"`
+	Mounts      []ServiceMount     `yaml:"mounts"      mapstructure:"mounts"`
 	Env         map[string]string  `yaml:"env"         mapstructure:"env"`
 	Healthcheck *HealthcheckConfig `yaml:"healthcheck" mapstructure:"healthcheck"`
+}
+
+// ServiceMount binds a host path or volume into a custom dependency container.
+type ServiceMount struct {
+	Type     string `yaml:"type"      mapstructure:"type"`
+	Source   string `yaml:"source"    mapstructure:"source"`
+	Target   string `yaml:"target"    mapstructure:"target"`
+	ReadOnly bool   `yaml:"read_only" mapstructure:"read_only"`
 }
 
 // HealthcheckConfig describes how to probe a custom service.
