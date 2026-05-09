@@ -16,11 +16,58 @@ A modern replacement for [kong-pongo](https://github.com/Kong/kong-pongo), writt
 
 ## Installation
 
+### Homebrew
+
+Once a release is published, macOS and Linux users can install koda from the tap:
+
 ```bash
-git clone https://github.com/kong/koda
-cd koda
-go build -buildvcs=false -o koda ./cmd/koda
+brew install raoxiaoyan/koda/koda
 ```
+
+If you prefer to add the tap first:
+
+```bash
+brew tap raoxiaoyan/koda
+brew install koda
+```
+
+### Prebuilt Binary
+
+Users do not need Go installed if they download a prebuilt release.
+
+For macOS and Linux, install the latest release directly:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/raoxiaoyan/koda/main/install.sh | sh
+```
+
+This installs `koda` into `~/.local/bin` by default and verifies the downloaded archive against the release `checksums.txt` file.
+
+You can target a specific release with `KODA_VERSION`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/raoxiaoyan/koda/main/install.sh | KODA_VERSION=v0.2.0 sh
+```
+
+You can also download release archives manually from GitHub Releases:
+
+- `koda_darwin_amd64.tar.gz`
+- `koda_darwin_arm64.tar.gz`
+- `koda_linux_amd64.tar.gz`
+- `koda_linux_arm64.tar.gz`
+- `koda_windows_amd64.zip`
+- `koda_windows_arm64.zip`
+
+### Build from Source
+
+```bash
+git clone git@github.com:raoxiaoyan/koda.git
+cd koda
+sh build.sh
+```
+
+Project metadata used by local builds and release automation lives in `.koda.env`.
+If you change the repository owner, repository name, tap repository, or default local version there, `build.sh`, the release workflow, and `koda version` will pick it up.
 
 ## Quick Start
 

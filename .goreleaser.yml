@@ -1,0 +1,63 @@
+version: 2
+
+project_name: koda
+
+before:
+  hooks:
+    - go mod download
+
+builds:
+  - id: koda
+    main: ./cmd/koda
+    binary: koda
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - darwin
+      - linux
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X github.com/kong/koda/internal/buildinfo.Version={{ .Version }} -X github.com/kong/koda/internal/buildinfo.Commit={{ .Commit }} -X github.com/kong/koda/internal/buildinfo.BuildDate={{ .Date }} -X 'github.com/kong/koda/internal/buildinfo.Description={{ .Env.KODA_DESCRIPTION }}' -X github.com/kong/koda/internal/buildinfo.RepositoryOwner={{ .Env.KODA_REPOSITORY_OWNER }} -X github.com/kong/koda/internal/buildinfo.RepositoryName={{ .Env.KODA_REPOSITORY_NAME }} -X github.com/kong/koda/internal/buildinfo.RepositoryGitURL={{ .Env.KODA_REPOSITORY_GIT_URL }} -X github.com/kong/koda/internal/buildinfo.RepositoryWebURL={{ .Env.KODA_REPOSITORY_URL }}
+
+archives:
+  - id: koda
+    ids:
+      - koda
+    name_template: "koda_{{ .Os }}_{{ .Arch }}"
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+
+checksum:
+  name_template: checksums.txt
+
+brews:
+  - ids:
+      - koda
+    name: koda
+    directory: Formula
+    homepage: "{{ .Env.KODA_REPOSITORY_URL }}"
+    description: "{{ .Env.KODA_DESCRIPTION }}"
+    commit_msg_template: "Brew formula update for {{ .ProjectName }} version {{ .Tag }}"
+    repository:
+      owner: "{{ .Env.KODA_HOMEBREW_TAP_OWNER }}"
+      name: "{{ .Env.KODA_HOMEBREW_TAP_NAME }}"
+      branch: main
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    commit_author:
+      name: github-actions[bot]
+      email: 41898282+github-actions[bot]@users.noreply.github.com
+    test: |
+      system "#{bin}/koda", "version"
+
+snapshot:
+  version_template: "{{ .Version }}-next"
+
+release:
+  prerelease: auto

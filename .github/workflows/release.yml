@@ -1,0 +1,73 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  goreleaser:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Load project metadata
+        shell: bash
+        run: |
+          set -a
+          source ./.koda.env
+          set +a
+
+          {
+            printf 'KODA_REPOSITORY_OWNER=%s\n' "$KODA_REPOSITORY_OWNER"
+            printf 'KODA_REPOSITORY_NAME=%s\n' "$KODA_REPOSITORY_NAME"
+            printf 'KODA_REPOSITORY_GIT_URL=%s\n' "${KODA_REPOSITORY_GIT_URL:-git@github.com:$KODA_REPOSITORY_OWNER/$KODA_REPOSITORY_NAME.git}"
+            printf 'KODA_HOMEBREW_TAP_OWNER=%s\n' "$KODA_HOMEBREW_TAP_OWNER"
+            printf 'KODA_HOMEBREW_TAP_NAME=%s\n' "$KODA_HOMEBREW_TAP_NAME"
+            printf 'KODA_DEFAULT_VERSION=%s\n' "$KODA_DEFAULT_VERSION"
+            printf 'KODA_REPOSITORY_URL=%s\n' "${KODA_REPOSITORY_WEB_URL:-https://github.com/$KODA_REPOSITORY_OWNER/$KODA_REPOSITORY_NAME}"
+            printf 'KODA_DESCRIPTION<<__EOF__\n%s\n__EOF__\n' "$KODA_DESCRIPTION"
+          } >> "$GITHUB_ENV"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Select GoReleaser mode
+        id: goreleaser_mode
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "args=release --clean" >> "$GITHUB_OUTPUT"
+          else
+            echo "args=release --clean --snapshot" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Validate Homebrew tap token
+        if: github.ref_type == 'tag'
+        run: |
+          if [ -z "${HOMEBREW_TAP_GITHUB_TOKEN}" ]; then
+            echo "HOMEBREW_TAP_GITHUB_TOKEN is required to publish ${KODA_HOMEBREW_TAP_OWNER}/${KODA_HOMEBREW_TAP_NAME}" >&2
+            exit 1
+          fi
+        env:
+          KODA_HOMEBREW_TAP_OWNER: ${{ env.KODA_HOMEBREW_TAP_OWNER }}
+          KODA_HOMEBREW_TAP_NAME: ${{ env.KODA_HOMEBREW_TAP_NAME }}
+          HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+
+      - name: Run GoReleaser
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          version: latest
+          args: ${{ steps.goreleaser_mode.outputs.args }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}

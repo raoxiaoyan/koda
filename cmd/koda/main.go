@@ -16,6 +16,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/kong/koda/internal/builder"
+	"github.com/kong/koda/internal/buildinfo"
 	"github.com/kong/koda/internal/config"
 	"github.com/kong/koda/internal/log"
 	"github.com/kong/koda/internal/runtime"
@@ -35,7 +36,7 @@ var (
 func main() {
 	root := &cobra.Command{
 		Use:   "koda",
-		Short: "Kong Plugin Development Workbench",
+		Short: buildinfo.Description,
 		Long: `Koda is a modern replacement for kong-pongo.
 
 It fixes all known pongo issues and adds multi-language plugin support,
@@ -811,9 +812,15 @@ func newVersionCmd() *cobra.Command {
 		Use:   "version",
 		Short: "Print koda version",
 		Run: func(cmd *cobra.Command, _ []string) {
-			fmt.Println("koda v0.2.0-mvp")
-			fmt.Println("Kong Plugin Development Workbench")
-			fmt.Println("https://github.com/kong/koda")
+			fmt.Printf("koda %s\n", buildinfo.Version)
+			if buildinfo.Commit != "" {
+				fmt.Printf("commit %s\n", buildinfo.Commit)
+			}
+			if buildinfo.BuildDate != "" {
+				fmt.Printf("built %s\n", buildinfo.BuildDate)
+			}
+			fmt.Println(buildinfo.Description)
+			fmt.Println(buildinfo.RepositoryURL())
 		},
 	}
 }
