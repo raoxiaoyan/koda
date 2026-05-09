@@ -17,6 +17,10 @@ gateway:
   version: "3.14.0.1"
   edition: "enterprise"
 
+  # Optional: use a custom local or remote Kong image instead of the registry image for gateway.version.
+  # Equivalent to --kong-image or Pongo's KONG_IMAGE=... pongo run.
+  # image: "kong-ee:local"
+
   # Kong EE license: choose one of the three options below.
   # Option 1: inline JSON (good for local development)
   # license_data: '{ "license": { ... } }'

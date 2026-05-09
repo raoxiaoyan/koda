@@ -1,0 +1,21 @@
+version: "2.0"
+project: "koda-smoke-plugin"
+
+gateway:
+  version: "3.9.0"
+  edition: "oss"
+
+services:
+  postgres: false
+
+plugins:
+  - name: "koda-smoke"
+    type: "lua"
+    path: "."
+
+test:
+  spec_dir: "spec"
+
+output:
+  show_error_log: true
+  error_log_tail: 50

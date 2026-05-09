@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	dockervolume "github.com/docker/docker/api/types/volume"
 	dockerclient "github.com/docker/docker/client"
 	"github.com/docker/docker/pkg/stdcopy"
+	"github.com/docker/go-connections/nat"
 	"github.com/moby/term"
 
 	"github.com/kong/koda/internal/builder"
@@ -35,6 +37,10 @@ type Environment struct {
 	uid         ResolvedUID
 	timeout     time.Duration
 	versionsDir string // path to koda's versions/ directory
+
+	testAssetsImageRef  string
+	testImageRef        string
+	developmentRevision string
 }
 
 const defaultKongPrefix = "/kong/servroot"
@@ -97,13 +103,36 @@ func (e *Environment) Up(ctx context.Context, projectPath string) error {
 		log.Success("PostgreSQL is ready")
 	}
 
+	if err := e.startCustomServices(ctx, projectPath); err != nil {
+		return fmt.Errorf("custom services: %w", err)
+	}
+
 	// Test image build.
 	baseImg := e.baseImage()
-	testAssetsImg := builder.TestAssetsImageTag(e.kv.Version)
-	testImg := e.testImage()
+	if e.cfg.Gateway.Image == "" && !e.kv.HasImageForEdition(e.cfg.Gateway.Edition) {
+		return fmt.Errorf("no %s image configured for Kong %s", e.cfg.Gateway.Edition, e.kv.Version)
+	}
 	log.Step("Pulling base Kong image %s", baseImg)
 	if err := e.pullImage(ctx, baseImg); err != nil {
 		return fmt.Errorf("pulling %s: %w", baseImg, err)
+	}
+
+	testAssetsImg, testImg, err := e.ResolveTestImageRefs(ctx)
+	if err != nil {
+		return fmt.Errorf("resolving test image refs: %w", err)
+	}
+	if e.kv.IsDevelopmentAlias() && !builder.ImageExists(ctx, e.cli, testImg) && !builder.ImageExists(ctx, e.cli, testAssetsImg) {
+		sourceRepo := e.kv.DevelopmentSourceRepo()
+		sourceDir := builder.ResolveLocalRepoDir(sourceRepo, projectPath, e.versionsDir)
+		if sourceDir != "" {
+			log.Infof("Development assets source: local %s checkout at %s", sourceRepo, sourceDir)
+		} else {
+			log.Infof("Development assets source: GitHub archive for %s at commit %s", sourceRepo, e.DevelopmentRevision())
+		}
+		log.Step("Building development assets image %s", testAssetsImg)
+		if err := builder.BuildDevelopmentAssetsImage(ctx, e.cli, baseImg, sourceRepo, e.DevelopmentRevision(), testAssetsImg, sourceDir, false); err != nil {
+			return fmt.Errorf("building development assets image: %w", err)
+		}
 	}
 
 	// Resolve or export the Dockerfile for the current version.
@@ -163,7 +192,7 @@ func (e *Environment) ensureDockerfile(forceExport bool) string {
 	// Forced build export: refresh the template in the version directory.
 	if forceExport {
 		if err := os.MkdirAll(versionDir, 0755); err == nil {
-			if err := builder.ExportDockerfile(versionDockerfile, e.baseImage(), builder.TestAssetsImageTag(e.kv.Version), templateDockerfile); err == nil {
+			if err := builder.ExportDockerfile(versionDockerfile, e.baseImage(), e.exportTestAssetsImage(), templateDockerfile); err == nil {
 				log.Infof("Exported Dockerfile → %s", versionDockerfile)
 				log.Infof("Customize it for Kong %s if needed, then run 'koda build --force' again", e.kv.Version)
 			} else {
@@ -181,7 +210,7 @@ func (e *Environment) ensureDockerfile(forceExport bool) string {
 
 	// First up: export into the version directory so users know they can customize it.
 	if err := os.MkdirAll(versionDir, 0755); err == nil {
-		if err := builder.ExportDockerfile(versionDockerfile, e.baseImage(), builder.TestAssetsImageTag(e.kv.Version), templateDockerfile); err == nil {
+		if err := builder.ExportDockerfile(versionDockerfile, e.baseImage(), e.exportTestAssetsImage(), templateDockerfile); err == nil {
 			log.Infof("Exported Dockerfile → %s", versionDockerfile)
 			log.Infof("You can customize it and run 'koda build --force' to apply changes")
 			return versionDockerfile
@@ -206,7 +235,7 @@ func (e *Environment) kongSpecDir() string {
 	if e.versionsDir == "" {
 		return ""
 	}
-	dir := filepath.Join(e.versionsDir, e.kv.Version, "spec")
+	dir := filepath.Join(e.versionsDir, e.kv.AssetsRelease(), "spec")
 	if info, err := os.Stat(dir); err == nil && info.IsDir() {
 		return dir
 	}
@@ -219,12 +248,16 @@ func (e *Environment) RunTests(ctx context.Context, projectPath string, bustedAr
 	if err := e.clearRuntimeVolume(ctx); err != nil {
 		return fmt.Errorf("resetting Kong runtime volume: %w", err)
 	}
+	kongImage, err := e.kongImage(ctx)
+	if err != nil {
+		return fmt.Errorf("resolving Kong test image: %w", err)
+	}
 
 	specDir := e.cfg.Test.SpecDir
 	if specDir == "" {
 		specDir = "spec"
 	}
-	containerSpecDir := "/custom-plugin/" + specDir
+	containerSpecDir := projectRelativePathToContainerPath(specDir)
 
 	setupTestConf := strings.Join([]string{
 		"tmp_conf=/tmp/koda_kong_tests.conf",
@@ -237,18 +270,18 @@ func (e *Environment) RunTests(ctx context.Context, projectPath string, bustedAr
 		"export KONG_SPEC_TEST_CONF_PATH=$tmp_conf",
 	}, " && ")
 
-	cmd := []string{"bash", "-c", setupTestConf + " && cd /kong && bin/busted --output=gtest " + containerSpecDir}
+	testArgs := []string{"--output=gtest", containerSpecDir}
 
-	helperPath := filepath.Join(projectPath, "spec", "helpers.lua")
+	helperPath := filepath.Join(projectPath, filepath.FromSlash(specDir), "helpers.lua")
 	if _, err := os.Stat(helperPath); err == nil {
-		cmd = []string{"bash", "-c", setupTestConf + " && cd /kong && bin/busted --helper=/custom-plugin/spec/helpers.lua --output=gtest " + containerSpecDir}
+		testArgs = append([]string{"--helper=" + projectRelativePathToContainerPath(filepath.ToSlash(filepath.Join(specDir, "helpers.lua")))}, testArgs...)
 	}
 
 	if len(bustedArgs) > 0 {
-		// Join the busted arguments into a single shell command string.
-		argStr := strings.Join(bustedArgs, " ")
-		cmd = []string{"bash", "-c", setupTestConf + " && cd /kong && bin/busted " + argStr}
+		testArgs = normalizeBustedArgs(projectPath, bustedArgs)
 	}
+
+	cmd := []string{"bash", "-c", setupTestConf + " && cd /kong && bin/busted " + shellJoinArgs(testArgs)}
 
 	log.Info("Running tests", "kong", e.kv.Version)
 	log.Debugf("Command: %s", strings.Join(cmd, " "))
@@ -258,7 +291,7 @@ func (e *Environment) RunTests(ctx context.Context, projectPath string, bustedAr
 	containerName := e.ns.ContainerName("test-run")
 	e.removeContainer(ctx, containerName) //nolint:errcheck
 	resp, err := e.cli.ContainerCreate(ctx, &container.Config{
-		Image: e.kongImage(),
+		Image: kongImage,
 		Cmd:   cmd,
 		Env:   e.buildKongEnv(nil),
 	}, &container.HostConfig{
@@ -305,6 +338,105 @@ func (e *Environment) RunTests(ctx context.Context, projectPath string, bustedAr
 	return nil
 }
 
+func normalizeBustedArgs(projectPath string, args []string) []string {
+	normalized := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+
+		switch {
+		case arg == "--helper" && i+1 < len(args):
+			normalized = append(normalized, arg)
+			i++
+			helperArg := args[i]
+			if mapped, ok := projectArgToContainerPath(projectPath, helperArg); ok {
+				helperArg = mapped
+			}
+			normalized = append(normalized, helperArg)
+			continue
+		case strings.HasPrefix(arg, "--helper="):
+			helperArg := strings.TrimPrefix(arg, "--helper=")
+			if mapped, ok := projectArgToContainerPath(projectPath, helperArg); ok {
+				arg = "--helper=" + mapped
+			}
+		default:
+			if mapped, ok := projectArgToContainerPath(projectPath, arg); ok {
+				arg = mapped
+			}
+		}
+
+		normalized = append(normalized, arg)
+	}
+	return normalized
+}
+
+func projectArgToContainerPath(projectPath, arg string) (string, bool) {
+	if arg == "" || strings.HasPrefix(arg, "-") {
+		return "", false
+	}
+
+	if arg == "/custom-plugin" || strings.HasPrefix(arg, "/custom-plugin/") {
+		return arg, true
+	}
+
+	if filepath.IsAbs(arg) {
+		return hostPathToContainerPath(projectPath, arg)
+	}
+
+	cleaned := filepath.Clean(arg)
+	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+
+	if strings.ContainsAny(arg, "*?[") {
+		return projectRelativePathToContainerPath(arg), true
+	}
+
+	if cleaned == "." || strings.Contains(filepath.ToSlash(cleaned), "/") {
+		return projectRelativePathToContainerPath(cleaned), true
+	}
+
+	candidate := filepath.Join(projectPath, cleaned)
+	if _, err := os.Stat(candidate); err == nil {
+		return projectRelativePathToContainerPath(cleaned), true
+	}
+
+	return "", false
+}
+
+func hostPathToContainerPath(projectPath, hostPath string) (string, bool) {
+	rel, err := filepath.Rel(filepath.Clean(projectPath), filepath.Clean(hostPath))
+	if err != nil {
+		return "", false
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return projectRelativePathToContainerPath(rel), true
+}
+
+func projectRelativePathToContainerPath(rel string) string {
+	cleaned := filepath.Clean(rel)
+	if cleaned == "." {
+		return "/custom-plugin"
+	}
+	return "/custom-plugin/" + filepath.ToSlash(cleaned)
+}
+
+func shellJoinArgs(args []string) string {
+	quoted := make([]string, 0, len(args))
+	for _, arg := range args {
+		quoted = append(quoted, shellQuoteArg(arg))
+	}
+	return strings.Join(quoted, " ")
+}
+
+func shellQuoteArg(arg string) string {
+	if arg == "" {
+		return "''"
+	}
+	return "'" + strings.ReplaceAll(arg, "'", "'\"'\"'") + "'"
+}
+
 // Down removes all containers and the network. No files left on host.
 // The test image (koda/kong:x.y.z-test) is preserved in Docker's image cache.
 func (e *Environment) Down(ctx context.Context) error {
@@ -340,9 +472,13 @@ func (e *Environment) Shell(ctx context.Context, projectPath string) error {
 	if err := e.prepareRuntimeVolume(ctx); err != nil {
 		return fmt.Errorf("runtime volume: %w", err)
 	}
+	kongImage, err := e.kongImage(ctx)
+	if err != nil {
+		return fmt.Errorf("resolving Kong test image: %w", err)
+	}
 
 	resp, err := e.cli.ContainerCreate(ctx, &container.Config{
-		Image:        e.kongImage(),
+		Image:        kongImage,
 		Cmd:          []string{"/bin/bash"},
 		Env:          e.buildKongEnv(nil),
 		WorkingDir:   "/custom-plugin",
@@ -422,8 +558,12 @@ func (e *Environment) TailFile(ctx context.Context, projectPath, filePath string
 
 	containerName := fmt.Sprintf("%s-tail", e.ns.Base)
 	e.removeContainer(ctx, containerName) //nolint:errcheck
+	kongImage, err := e.kongImage(ctx)
+	if err != nil {
+		return "", fmt.Errorf("resolving Kong test image: %w", err)
+	}
 	resp, err := e.cli.ContainerCreate(ctx, &container.Config{
-		Image: e.kongImage(),
+		Image: kongImage,
 		Cmd:   []string{"bash", "-c", script, "koda-tail", filePath},
 		Env:   e.buildKongEnv(nil),
 	}, &container.HostConfig{
@@ -580,15 +720,273 @@ func (e *Environment) startPostgres(ctx context.Context) error {
 	return e.cli.ContainerStart(ctx, name, container.StartOptions{})
 }
 
+func (e *Environment) startCustomServices(ctx context.Context, projectPath string) error {
+	if len(e.cfg.Services.Custom) > 0 {
+		log.Debugf("Custom services resolve relative bind mounts from plugin root %s", projectPath)
+	}
+	for _, service := range e.cfg.Services.Custom {
+		log.Step("Starting custom service %s (%s)", service.Name, service.Image)
+		if err := e.startCustomService(ctx, projectPath, service); err != nil {
+			return fmt.Errorf("%s: %w", service.Name, err)
+		}
+
+		timeout := e.customServiceTimeout(service)
+		log.Step("Waiting for custom service %s (timeout: %s)", service.Name, timeout)
+		if err := e.waitForCustomService(ctx, service, timeout); err != nil {
+			return fmt.Errorf("%s: %w", service.Name, err)
+		}
+		log.Success("Custom service is ready", "service", service.Name)
+	}
+	return nil
+}
+
+func (e *Environment) startCustomService(ctx context.Context, projectPath string, service config.CustomService) error {
+	if service.Name == "" {
+		return fmt.Errorf("custom service name is required")
+	}
+	if service.Image == "" {
+		return fmt.Errorf("custom service image is required")
+	}
+
+	name := e.ns.ContainerName(service.Name)
+	e.removeContainer(ctx, name) //nolint:errcheck
+
+	if err := e.pullImage(ctx, service.Image); err != nil {
+		return fmt.Errorf("pulling %s: %w", service.Image, err)
+	}
+
+	mounts, err := e.customServiceMounts(projectPath, service)
+	if err != nil {
+		return err
+	}
+	exposedPorts, portBindings, err := customServicePortBindings(service.Ports)
+	if err != nil {
+		return err
+	}
+	aliases := customServiceAliases(service)
+	if len(aliases) > 0 {
+		log.Debugf("Custom service %s network aliases: %s", service.Name, strings.Join(aliases, ", "))
+	}
+	if len(service.Ports) > 0 {
+		log.Debugf("Custom service %s port specs: %s", service.Name, strings.Join(service.Ports, ", "))
+	}
+
+	resp, err := e.cli.ContainerCreate(ctx,
+		&container.Config{
+			Image:        service.Image,
+			Cmd:          service.Command,
+			Env:          flattenEnv(service.Env),
+			ExposedPorts: exposedPorts,
+		},
+		&container.HostConfig{
+			Mounts:       mounts,
+			PortBindings: portBindings,
+			NetworkMode:  container.NetworkMode(e.ns.NetworkName()),
+		},
+		&dockernetwork.NetworkingConfig{
+			EndpointsConfig: map[string]*dockernetwork.EndpointSettings{
+				e.ns.NetworkName(): {Aliases: aliases},
+			},
+		},
+		nil,
+		name,
+	)
+	if err != nil {
+		return fmt.Errorf("creating container: %w", err)
+	}
+
+	if err := e.cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
+		e.cli.ContainerRemove(context.Background(), resp.ID, container.RemoveOptions{Force: true}) //nolint:errcheck
+		return fmt.Errorf("starting container: %w", err)
+	}
+
+	return nil
+}
+
+func (e *Environment) waitForCustomService(ctx context.Context, service config.CustomService, timeout time.Duration) error {
+	name := e.ns.ContainerName(service.Name)
+	if service.Healthcheck == nil || service.Healthcheck.HTTP == nil {
+		return WaitForContainer(ctx, e.cli, name, timeout)
+	}
+
+	hostPort, err := e.hostPortForContainerPort(ctx, name, service.Healthcheck.HTTP.Port)
+	if err != nil {
+		return err
+	}
+
+	path := service.Healthcheck.HTTP.Path
+	if path == "" {
+		path = "/"
+	}
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	url := "http://" + hostPort + path
+	log.Debugf("Custom service %s HTTP healthcheck: %s", service.Name, url)
+	return waitForHTTPService(ctx, client, url, timeout)
+}
+
+func (e *Environment) customServiceTimeout(service config.CustomService) time.Duration {
+	if service.Healthcheck != nil && service.Healthcheck.Timeout != "" {
+		if timeout, err := time.ParseDuration(service.Healthcheck.Timeout); err == nil {
+			return timeout
+		}
+		log.Warnf("Invalid custom service health timeout %q for %s, using %s", service.Healthcheck.Timeout, service.Name, e.timeout)
+	}
+	return e.timeout
+}
+
+func (e *Environment) customServiceMounts(projectPath string, service config.CustomService) ([]mount.Mount, error) {
+	mounts := make([]mount.Mount, 0, len(service.Mounts))
+	for _, configured := range service.Mounts {
+		if configured.Target == "" {
+			return nil, fmt.Errorf("custom service %s mount target is required", service.Name)
+		}
+
+		mountType := mount.TypeBind
+		if configured.Type != "" {
+			switch configured.Type {
+			case string(mount.TypeBind):
+				mountType = mount.TypeBind
+			case string(mount.TypeVolume):
+				mountType = mount.TypeVolume
+			default:
+				return nil, fmt.Errorf("custom service %s mount type %q is not supported", service.Name, configured.Type)
+			}
+		}
+
+		source := configured.Source
+		if source == "" {
+			return nil, fmt.Errorf("custom service %s mount source is required", service.Name)
+		}
+		if mountType == mount.TypeBind {
+			resolvedSource := resolveCustomMountSource(projectPath, source)
+			log.Debugf("Custom service %s bind mount: %s -> %s (plugin root %s)", service.Name, resolvedSource, configured.Target, projectPath)
+			source = resolvedSource
+		} else {
+			log.Debugf("Custom service %s volume mount: %s -> %s", service.Name, source, configured.Target)
+		}
+
+		mounts = append(mounts, mount.Mount{
+			Type:     mountType,
+			Source:   source,
+			Target:   configured.Target,
+			ReadOnly: configured.ReadOnly,
+		})
+	}
+	return mounts, nil
+}
+
+func resolveCustomMountSource(projectPath, source string) string {
+	expanded := os.Expand(source, func(key string) string {
+		if key == "PWD" {
+			return projectPath
+		}
+		return os.Getenv(key)
+	})
+	if filepath.IsAbs(expanded) {
+		return filepath.Clean(expanded)
+	}
+	return filepath.Clean(filepath.Join(projectPath, expanded))
+}
+
+func flattenEnv(env map[string]string) []string {
+	if len(env) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(env))
+	for key, value := range env {
+		out = append(out, key+"="+value)
+	}
+	return out
+}
+
+func customServicePortBindings(specs []string) (nat.PortSet, nat.PortMap, error) {
+	if len(specs) == 0 {
+		return nil, nil, nil
+	}
+
+	exposedPorts, portBindings, err := nat.ParsePortSpecs(specs)
+	if err != nil {
+		return nil, nil, fmt.Errorf("parsing custom service ports: %w", err)
+	}
+	return exposedPorts, portBindings, nil
+}
+
+func customServiceAliases(service config.CustomService) []string {
+	aliases := []string{service.Name}
+	if service.Alias != "" && service.Alias != service.Name {
+		aliases = append(aliases, service.Alias)
+	}
+	return aliases
+}
+
+func (e *Environment) hostPortForContainerPort(ctx context.Context, containerName string, port int) (string, error) {
+	info, err := e.cli.ContainerInspect(ctx, containerName)
+	if err != nil {
+		return "", fmt.Errorf("inspecting %s: %w", containerName, err)
+	}
+	if info.NetworkSettings == nil {
+		return "", fmt.Errorf("container %s has no network settings", containerName)
+	}
+
+	binding := info.NetworkSettings.Ports[nat.Port(fmt.Sprintf("%d/tcp", port))]
+	if len(binding) == 0 {
+		return "", fmt.Errorf("custom service %s does not publish port %d/tcp required by the HTTP healthcheck", containerName, port)
+	}
+
+	hostIP := binding[0].HostIP
+	if hostIP == "" || hostIP == "0.0.0.0" {
+		hostIP = "127.0.0.1"
+	}
+	return hostIP + ":" + binding[0].HostPort, nil
+}
+
+func waitForHTTPService(ctx context.Context, client *http.Client, rawURL string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case tick := <-ticker.C:
+			if tick.After(deadline) {
+				return fmt.Errorf("timeout waiting for HTTP healthcheck %s after %s", rawURL, timeout)
+			}
+
+			request, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+			if err != nil {
+				return err
+			}
+			response, err := client.Do(request)
+			if err != nil {
+				continue
+			}
+			response.Body.Close()
+			if response.StatusCode >= 200 && response.StatusCode < 400 {
+				return nil
+			}
+		}
+	}
+}
+
 func (e *Environment) runMigrations(ctx context.Context) error {
 	cmd := e.kv.Migrations.BootstrapCmd
 	if len(cmd) == 0 {
 		cmd = []string{"kong", "migrations", "bootstrap"}
 	}
 	name := e.ns.ContainerName("migrations")
+	kongImage, err := e.kongImage(ctx)
+	if err != nil {
+		return fmt.Errorf("resolving Kong test image: %w", err)
+	}
 
 	resp, err := e.cli.ContainerCreate(ctx, &container.Config{
-		Image: e.kongImage(),
+		Image: kongImage,
 		Cmd:   cmd,
 		Env:   e.buildKongEnv(nil),
 		// No User: run as kong to write Kong-owned dirs
@@ -678,8 +1076,12 @@ func (e *Environment) clearRuntimeVolume(ctx context.Context) error {
 func (e *Environment) runRuntimeHelper(ctx context.Context, name string, cmd []string) error {
 	containerName := e.ns.ContainerName(name)
 	e.removeContainer(ctx, containerName) //nolint:errcheck
+	kongImage, err := e.kongImage(ctx)
+	if err != nil {
+		return fmt.Errorf("resolving Kong test image: %w", err)
+	}
 	resp, err := e.cli.ContainerCreate(ctx, &container.Config{
-		Image: e.kongImage(),
+		Image: kongImage,
 		User:  "root",
 		Cmd:   cmd,
 	}, &container.HostConfig{
@@ -736,8 +1138,12 @@ func (e *Environment) kongMounts(projectPath string, pluginReadOnly bool) []moun
 			ReadOnly: true,
 		})
 	} else {
-		log.Debugf("No Kong spec helpers found at versions/%s/spec/ — skipping mount", e.kv.Version)
-		log.Debugf("If your tests use 'require spec.helpers', add the files to versions/%s/spec/", e.kv.Version)
+		assetsVersion := e.kv.AssetsRelease()
+		log.Debugf("No Kong spec helpers found at versions/%s/spec/ — skipping mount", assetsVersion)
+		if assetsVersion != e.kv.Version {
+			log.Debugf("Kong alias %s reuses helper assets from versions/%s/spec/", e.kv.Version, assetsVersion)
+		}
+		log.Debugf("If your tests use 'require spec.helpers', add the files to versions/%s/spec/", assetsVersion)
 	}
 
 	return mounts
@@ -818,6 +1224,7 @@ func (e *Environment) buildKongEnv(sidecarEnv map[string]string) []string {
 	}
 	if license != "" {
 		env["KONG_LICENSE_DATA"] = license
+		env["KONG_TEST_LICENSE_DATA"] = license
 	} else if e.cfg.Gateway.Edition == "enterprise" {
 		log.Warnf("KONG_LICENSE_DATA is empty — EE features will not work")
 		log.Warnf("Set via: env KONG_LICENSE_DATA, koda.yaml gateway.license_data, or gateway.license_path")
@@ -838,16 +1245,52 @@ func (e *Environment) baseImage() string {
 	return e.kv.ImageRef(e.cfg.Gateway.Edition)
 }
 
-// testImage returns the koda test image tag (base + busted).
-// e.g. "koda/kong:3.7.1-test"
-func (e *Environment) testImage() string {
-	return builder.TestImageTag(e.baseImage())
+// ResolveTestImageRefs returns the test-assets and test image tags for the current Kong selection.
+// Development aliases resolve to commit-specific local tags derived from the base image revision label.
+func (e *Environment) ResolveTestImageRefs(ctx context.Context) (string, string, error) {
+	if e.testAssetsImageRef != "" && e.testImageRef != "" {
+		return e.testAssetsImageRef, e.testImageRef, nil
+	}
+
+	testAssetsImg := builder.TestAssetsImageTag(e.kv.AssetsRelease())
+	testImg := builder.TestImageTag(e.baseImage())
+	e.developmentRevision = ""
+
+	if e.kv.IsDevelopmentAlias() {
+		revision, err := builder.ResolveImageRevision(ctx, e.cli, e.baseImage())
+		if err != nil {
+			return "", "", err
+		}
+		e.developmentRevision = revision
+		testAssetsImg = builder.DevelopmentTestAssetsImageTag(e.kv.Version, revision)
+		testImg = builder.TestImageTagWithVariant(e.baseImage(), revision)
+	}
+
+	e.testAssetsImageRef = testAssetsImg
+	e.testImageRef = testImg
+	return testAssetsImg, testImg, nil
+}
+
+func (e *Environment) exportTestAssetsImage() string {
+	if e.testAssetsImageRef != "" {
+		return e.testAssetsImageRef
+	}
+	return builder.TestAssetsImageTag(e.kv.AssetsRelease())
+}
+
+// DevelopmentRevision returns the resolved OCI revision for dev/dev-ee aliases.
+func (e *Environment) DevelopmentRevision() string {
+	return e.developmentRevision
 }
 
 // kongImage returns the image to use for all Kong containers (migrations, tests, shell).
 // Always the test image so busted is available.
-func (e *Environment) kongImage() string {
-	return e.testImage()
+func (e *Environment) kongImage(ctx context.Context) (string, error) {
+	_, testImg, err := e.ResolveTestImageRefs(ctx)
+	if err != nil {
+		return "", err
+	}
+	return testImg, nil
 }
 
 func (e *Environment) pullImage(ctx context.Context, ref string) error {
@@ -1000,7 +1443,7 @@ func (e *Environment) checkEEPrereqs() error {
 			"    koda.yaml: gateway.license_path: ./license.json")
 	}
 
-	if e.kv.ImageRef("enterprise") == ":" {
+	if e.cfg.Gateway.Image == "" && e.kv.ImageRef("enterprise") == ":" {
 		errs = append(errs, fmt.Sprintf("no EE image configured for Kong %s", e.kv.Version))
 	}
 

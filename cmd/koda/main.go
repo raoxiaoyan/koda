@@ -27,6 +27,7 @@ import (
 
 var (
 	flagKongVersion string
+	flagKongImage   string
 	flagEdition     string
 	flagProject     string
 	flagVerbose     bool
@@ -48,7 +49,8 @@ concurrent matrix testing, and a first-class developer experience.`,
 		},
 	}
 
-	root.PersistentFlags().StringVar(&flagKongVersion, "kong-version", "", "Kong version (3.7.1 / 3.7.x / latest)")
+	root.PersistentFlags().StringVar(&flagKongVersion, "kong-version", "", "Kong version (3.7.1 / 3.7.x / latest / dev / dev-ee)")
+	root.PersistentFlags().StringVar(&flagKongImage, "kong-image", "", "Custom Kong base image (equivalent to Pongo's KONG_IMAGE)")
 	root.PersistentFlags().StringVar(&flagEdition, "edition", "", "Kong edition: oss or enterprise")
 	root.PersistentFlags().StringVarP(&flagProject, "project", "C", "", "Plugin project directory (default: $KODA_PROJECT or CWD)")
 	root.PersistentFlags().BoolVarP(&flagVerbose, "verbose", "v", false, "Verbose output (charmbracelet/log debug level)")
@@ -106,7 +108,7 @@ func setup() (*env, error) {
 	}
 
 	// Load config
-	cfg, err := config.Load(projectPath)
+	cfg, loadMeta, err := config.Load(projectPath)
 	if err != nil {
 		return nil, fmt.Errorf("loading config: %w", err)
 	}
@@ -123,7 +125,11 @@ func setup() (*env, error) {
 	}
 	log.Debugf("Project: %s", projectPath)
 
-	config.ApplyFlags(cfg, flagKongVersion, flagEdition, 0)
+	if envImage := strings.TrimSpace(os.Getenv("KONG_IMAGE")); envImage != "" && flagKongImage == "" {
+		cfg.Gateway.Image = envImage
+	}
+
+	config.ApplyFlags(cfg, flagKongVersion, flagEdition, flagKongImage, 0)
 
 	// Resolve versions dir: env KODA_VERSIONS_DIR > koda.yaml koda_versions_dir > auto-detect > embedded
 	versionsDir := os.Getenv("KODA_VERSIONS_DIR")
@@ -163,11 +169,154 @@ func setup() (*env, error) {
 		return nil, err
 	}
 
+	if err := normalizeGatewayConfig(cfg, loadMeta, registry, cli); err != nil {
+		return nil, err
+	}
+
 	return &env{cli: cli, cfg: cfg, registry: registry, projectPath: projectPath, versionsDir: runtimeVersionsDir}, nil
 }
 
+func normalizeGatewayConfig(cfg *config.ProjectConfig, meta config.LoadMetadata, registry *versions.Registry, cli *dockerclient.Client) error {
+	versionExplicit := flagKongVersion != "" || meta.GatewayVersionSet
+	editionExplicit := flagEdition != "" || meta.GatewayEditionSet
+	imageExplicit := flagKongImage != "" || strings.TrimSpace(os.Getenv("KONG_IMAGE")) != "" || meta.GatewayImageSet
+
+	if !versionExplicit {
+		switch {
+		case imageExplicit:
+			cfg.Gateway.Version = ""
+		case editionExplicit && cfg.Gateway.Edition == "enterprise":
+			kv, err := registry.LatestForEdition("enterprise")
+			if err != nil {
+				return err
+			}
+			cfg.Gateway.Version = kv.Version
+		default:
+			kv, err := registry.LatestForEdition("oss")
+			if err != nil {
+				return err
+			}
+			cfg.Gateway.Version = kv.Version
+		}
+	}
+
+	if !editionExplicit {
+		edition, err := inferGatewayEdition(cfg, registry, cli)
+		if err != nil {
+			return err
+		}
+		cfg.Gateway.Edition = edition
+	}
+
+	if cfg.Gateway.Edition == "" {
+		cfg.Gateway.Edition = "oss"
+	}
+
+	return nil
+}
+
+func inferGatewayEdition(cfg *config.ProjectConfig, registry *versions.Registry, cli *dockerclient.Client) (string, error) {
+	if cfg.Gateway.Image != "" && cfg.Gateway.Version != versions.DevelopmentVersionAlias && cfg.Gateway.Version != versions.DevelopmentEEVersionAlias {
+		imageVersion, err := builder.ResolveImageVersion(context.Background(), cli, cfg.Gateway.Image, resolveGatewayLicense(cfg))
+		if err != nil {
+			return "", fmt.Errorf("reading Kong version from gateway image %s: %w", cfg.Gateway.Image, err)
+		}
+		if kv, err := registry.Resolve(imageVersion); err == nil {
+			if kv.HasImageForEdition("oss") && !kv.HasImageForEdition("enterprise") {
+				return "oss", nil
+			}
+			if kv.HasImageForEdition("enterprise") && !kv.HasImageForEdition("oss") {
+				return "enterprise", nil
+			}
+		}
+		return inferEditionFromVersionSpec(imageVersion), nil
+	}
+
+	if cfg.Gateway.Version == "" || cfg.Gateway.Version == "latest" {
+		return "oss", nil
+	}
+
+	if strings.HasSuffix(cfg.Gateway.Version, ".x") {
+		return inferEditionFromVersionSpec(cfg.Gateway.Version), nil
+	}
+
+	if cfg.Gateway.Version == versions.DevelopmentVersionAlias || cfg.Gateway.Version == versions.DevelopmentEEVersionAlias {
+		return inferEditionFromVersionSpec(cfg.Gateway.Version), nil
+	}
+
+	if kv, err := registry.Resolve(cfg.Gateway.Version); err == nil {
+		if kv.HasImageForEdition("oss") && !kv.HasImageForEdition("enterprise") {
+			return "oss", nil
+		}
+		if kv.HasImageForEdition("enterprise") && !kv.HasImageForEdition("oss") {
+			return "enterprise", nil
+		}
+	}
+
+	return inferEditionFromVersionSpec(cfg.Gateway.Version), nil
+}
+
+func inferEditionFromVersionSpec(spec string) string {
+	switch spec {
+	case "", "latest", versions.DevelopmentVersionAlias:
+		return "oss"
+	case versions.DevelopmentEEVersionAlias:
+		return "enterprise"
+	}
+
+	if strings.HasSuffix(spec, ".x") {
+		if strings.Count(spec, ".") >= 3 {
+			return "enterprise"
+		}
+		return "oss"
+	}
+
+	if strings.Count(spec, ".") >= 3 {
+		return "enterprise"
+	}
+	return "oss"
+}
+
 func (e *env) resolveVersion() (*versions.KongVersion, error) {
-	return e.registry.Resolve(e.cfg.Gateway.Version)
+	if e.cfg.Gateway.Image != "" {
+		if e.cfg.Gateway.Version == versions.DevelopmentVersionAlias || e.cfg.Gateway.Version == versions.DevelopmentEEVersionAlias {
+			return e.registry.ResolveForEdition(e.cfg.Gateway.Version, e.cfg.Gateway.Edition)
+		}
+
+		imageVersion, err := builder.ResolveImageVersion(context.Background(), e.cli, e.cfg.Gateway.Image, resolveGatewayLicense(e.cfg))
+		if err != nil {
+			return nil, fmt.Errorf("reading Kong version from gateway image %s: %w", e.cfg.Gateway.Image, err)
+		}
+		kv, err := e.registry.ResolveForEdition(imageVersion, e.cfg.Gateway.Edition)
+		if err != nil {
+			return nil, fmt.Errorf("gateway image %s reports unsupported Kong version %q: %w", e.cfg.Gateway.Image, imageVersion, err)
+		}
+		log.Infof("Custom Kong image %s reports Kong %s", e.cfg.Gateway.Image, imageVersion)
+		return kv, nil
+	}
+	return e.registry.ResolveForEdition(e.cfg.Gateway.Version, e.cfg.Gateway.Edition)
+}
+
+func resolveGatewayLicense(cfg *config.ProjectConfig) string {
+	license := strings.TrimSpace(os.Getenv("KONG_LICENSE_DATA"))
+	if license != "" {
+		return license
+	}
+
+	license = strings.TrimSpace(cfg.Gateway.LicenseData)
+	if license != "" {
+		return license
+	}
+
+	if cfg.Gateway.LicensePath == "" {
+		return ""
+	}
+
+	data, err := os.ReadFile(cfg.Gateway.LicensePath)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
 }
 
 func (e *env) makeNS(kv *versions.KongVersion) runtime.Namespace {
@@ -620,20 +769,26 @@ func newDoctorCmd() *cobra.Command {
 					log.Warn("No koda.yaml found — using defaults", "path", configPath)
 					log.Infof("Run 'koda init' to create one")
 				}
-				log.Info("Active config", "version", e.cfg.Gateway.Version, "edition", e.cfg.Gateway.Edition)
+				log.Info("Active config", "version", e.cfg.Gateway.Version, "edition", e.cfg.Gateway.Edition, "image", e.cfg.Gateway.Image)
 			}
 
 			// 6. EE checks
 			if setupErr == nil && e.cfg.Gateway.Edition == "enterprise" {
 				kv, err := e.resolveVersion()
 				if err == nil {
-					eeImg := kv.ImageRef("enterprise")
+					eeImg := e.cfg.Gateway.Image
+					if eeImg == "" {
+						eeImg = kv.ImageRef("enterprise")
+					}
 					if eeImg != ":" {
 						log.Success("EE image configured", "image", eeImg)
 					} else {
 						log.Error("EE image not configured", "version", kv.Version)
 						allOK = false
 					}
+				} else {
+					log.Error("Could not resolve Kong version from configured image", "err", err)
+					allOK = false
 				}
 				if os.Getenv("KONG_LICENSE_DATA") == "" {
 					log.Error("Enterprise edition selected but KONG_LICENSE_DATA is not set")
@@ -672,10 +827,16 @@ The test image is built once and cached by Docker. Use this command to:
   - Use a custom Dockerfile with extra dependencies
   - Rebuild after a Kong version update
 
+Development aliases:
+	- dev/dev-ee automatically resolve the base image revision label and build commit-matched Kong dev assets
+	- dev-ee requires a local kong-ee checkout, auto-detected from common sibling paths or set via KODA_KONG_EE_SOURCE_DIR
+
 Examples:
   koda build                                  # build with embedded Dockerfile
 	koda build --force                          # export Dockerfile and rebuild without cache
 	koda build -f                               # short form of --force
+	koda build --kong-version dev               # use Kong OSS development image + matching dev assets
+	KODA_KONG_EE_SOURCE_DIR=../kong-ee koda build --kong-version dev-ee --edition enterprise
   koda build --pongo                          # build kong-test-assets from kong-pongo, then build test image
   koda build --no-cache                       # force full rebuild
   koda build --dockerfile ./my-Dockerfile     # use custom Dockerfile
@@ -695,21 +856,13 @@ Examples:
 			}
 			effectiveNoCache := noCache || force
 
-			resolvedDockerfilePath := dockerfilePath
-			if resolvedDockerfilePath == "" {
-				resolvedDockerfilePath = runtimeEnv.ResolveDockerfile(force)
+			baseImg := e.cfg.Gateway.Image
+			if baseImg == "" {
+				if !kv.HasImageForEdition(e.cfg.Gateway.Edition) {
+					return fmt.Errorf("no %s image configured for Kong %s", e.cfg.Gateway.Edition, kv.Version)
+				}
+				baseImg = kv.ImageRef(e.cfg.Gateway.Edition)
 			}
-
-			baseImg := kv.ImageRef(e.cfg.Gateway.Edition)
-			testAssetsImg := builder.TestAssetsImageTag(kv.Version)
-			testImg := builder.TestImageTag(baseImg)
-
-			log.Info("Building test image",
-				"base", baseImg,
-				"test", testImg,
-				"no-cache", effectiveNoCache,
-				"force", force,
-			)
 
 			// Pull base image first
 			ctx, cancel := sigctx()
@@ -720,7 +873,43 @@ Examples:
 				return fmt.Errorf("pulling base image: %w", err)
 			}
 
-			if usePongo {
+			testAssetsImg, testImg, err := runtimeEnv.ResolveTestImageRefs(ctx)
+			if err != nil {
+				return fmt.Errorf("resolving test image refs: %w", err)
+			}
+
+			resolvedDockerfilePath := dockerfilePath
+			if resolvedDockerfilePath == "" {
+				resolvedDockerfilePath = runtimeEnv.ResolveDockerfile(force)
+			}
+
+			log.Info("Building test image",
+				"kong", kv.Version,
+				"assets", testAssetsImg,
+				"base", baseImg,
+				"test", testImg,
+				"no-cache", effectiveNoCache,
+				"force", force,
+			)
+
+			if kv.IsDevelopmentAlias() {
+				sourceRepo := kv.DevelopmentSourceRepo()
+				sourceDir := builder.ResolveLocalRepoDir(sourceRepo, e.projectPath, e.versionsDir)
+				if effectiveNoCache && builder.ImageExists(ctx, e.cli, testAssetsImg) {
+					log.Step("Removing cached image %s (forced rebuild)", testAssetsImg)
+					if _, err := e.cli.ImageRemove(ctx, testAssetsImg, image.RemoveOptions{Force: true}); err != nil {
+						log.Warnf("Could not remove %s: %v", testAssetsImg, err)
+					}
+				}
+				if effectiveNoCache || !builder.ImageExists(ctx, e.cli, testAssetsImg) {
+					log.Step("Building development assets image %s", testAssetsImg)
+					if err := builder.BuildDevelopmentAssetsImage(ctx, e.cli, baseImg, sourceRepo, runtimeEnv.DevelopmentRevision(), testAssetsImg, sourceDir, effectiveNoCache); err != nil {
+						log.ClassifyError(err)
+						return err
+					}
+				}
+			} else if usePongo {
+
 				if effectiveNoCache && builder.ImageExists(ctx, e.cli, testAssetsImg) {
 					log.Step("Removing cached image %s (forced rebuild)", testAssetsImg)
 					if _, err := e.cli.ImageRemove(ctx, testAssetsImg, image.RemoveOptions{Force: true}); err != nil {
@@ -729,7 +918,7 @@ Examples:
 				}
 
 				log.Step("Building pongo assets image %s", testAssetsImg)
-				if err := builder.BuildPongoAssetsImage(ctx, e.cli, baseImg, kv.Version, testAssetsImg, effectiveNoCache); err != nil {
+				if err := builder.BuildPongoAssetsImage(ctx, e.cli, baseImg, kv.AssetsRelease(), testAssetsImg, effectiveNoCache); err != nil {
 					log.ClassifyError(err)
 					return err
 				}
@@ -792,8 +981,10 @@ func newInitCmd() *cobra.Command {
 project: "my-kong-plugin"
 
 gateway:
-  version: "3.9.0.0"
-  edition: "enterprise"
+  version: "3.9.0"
+  # edition is optional; 3-part versions infer oss, 4-part versions infer enterprise.
+  # edition: "oss"
+  # image: "kong-ee:local"
   # license_path: "./license.json"
 
 services:
@@ -813,7 +1004,7 @@ output:
 			if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
 				return fmt.Errorf("writing koda.yaml: %w", err)
 			}
-			log.Success("Created %s", configPath)
+			log.Success("Created koda.yaml", "path", configPath)
 
 			// Add .koda/vendor to .gitignore
 			gitignorePath := filepath.Join(projectPath, ".gitignore")

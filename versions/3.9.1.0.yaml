@@ -1,12 +1,6 @@
 version: "3.9.1.0"
 
 images:
-  oss:
-    repository: "kong"
-    tag: "3.9.0"
-    platforms:
-      - "linux/amd64"
-      - "linux/arm64"
   enterprise:
     repository: "kong/kong-gateway"
     tag: "3.9.1.0"

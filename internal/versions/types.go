@@ -1,9 +1,23 @@
 package versions
 
+const (
+	DevelopmentVersionAlias   = "dev"
+	DevelopmentEEVersionAlias = "dev-ee"
+
+	DevelopmentOSSRepository = "kong/kong"
+	DevelopmentEERepository  = "kong/kong-gateway-dev"
+	DevelopmentImageTag      = "master-ubuntu"
+
+	DevelopmentOSSSourceRepo = "kong"
+	DevelopmentEESourceRepo  = "kong-ee"
+)
+
 // KongVersion represents a single Kong version's full configuration,
 // loaded from versions/<version>.yaml
 type KongVersion struct {
 	Version string `yaml:"version"`
+
+	AssetsVersion string `yaml:"assets_version"`
 
 	Images struct {
 		OSS struct {
@@ -41,10 +55,10 @@ type KongVersion struct {
 	} `yaml:"env"`
 
 	Features struct {
-		Wasm        bool `yaml:"wasm"`
-		HybridMode  bool `yaml:"hybrid_mode"`
-		DBLess      bool `yaml:"dbless"`
-		FIPS        bool `yaml:"fips"`
+		Wasm       bool `yaml:"wasm"`
+		HybridMode bool `yaml:"hybrid_mode"`
+		DBLess     bool `yaml:"dbless"`
+		FIPS       bool `yaml:"fips"`
 	} `yaml:"features"`
 
 	Migrations struct {
@@ -83,6 +97,36 @@ func (kv *KongVersion) ImageRef(edition string) string {
 		return kv.Images.EE.Repository + ":" + kv.Images.EE.Tag
 	}
 	return kv.Images.OSS.Repository + ":" + kv.Images.OSS.Tag
+}
+
+// AssetsRelease returns the release-backed assets version for this KongVersion.
+// Development aliases reuse the latest known release helpers as a fallback.
+func (kv *KongVersion) AssetsRelease() string {
+	if kv.AssetsVersion != "" {
+		return kv.AssetsVersion
+	}
+	return kv.Version
+}
+
+// IsDevelopmentAlias reports whether the version spec resolves to a development image alias.
+func (kv *KongVersion) IsDevelopmentAlias() bool {
+	return kv.Version == DevelopmentVersionAlias || kv.Version == DevelopmentEEVersionAlias
+}
+
+// DevelopmentSourceRepo returns the source repository name that holds the dev files.
+func (kv *KongVersion) DevelopmentSourceRepo() string {
+	if kv.Version == DevelopmentEEVersionAlias {
+		return DevelopmentEESourceRepo
+	}
+	return DevelopmentOSSSourceRepo
+}
+
+// HasImageForEdition reports whether this KongVersion defines an image for the requested edition.
+func (kv *KongVersion) HasImageForEdition(edition string) bool {
+	if edition == "enterprise" {
+		return kv.Images.EE.Repository != "" && kv.Images.EE.Tag != ""
+	}
+	return kv.Images.OSS.Repository != "" && kv.Images.OSS.Tag != ""
 }
 
 // PostgresImage returns the postgres docker image for this Kong version.

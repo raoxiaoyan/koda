@@ -214,12 +214,18 @@ func sanitizeCacheKey(value string) string {
 //   - "3.7.1"       → exact match
 //   - "3.7.x"       → newest 3.7.* patch
 //   - "3.x"         → newest 3.* minor+patch
+//   - "dev"         → latest OSS development image with latest known release assets
+//   - "dev-ee"      → latest EE development image with latest known release assets
 func (r *Registry) Resolve(spec string) (*KongVersion, error) {
 	if spec == "" || spec == "latest" {
 		if len(r.sorted) == 0 {
 			return nil, fmt.Errorf("no versions available in registry")
 		}
 		return r.versions[r.sorted[len(r.sorted)-1]], nil
+	}
+
+	if spec == DevelopmentVersionAlias || spec == DevelopmentEEVersionAlias {
+		return r.resolveDevelopmentAlias(spec)
 	}
 
 	// Exact match first
@@ -243,6 +249,95 @@ func (r *Registry) Resolve(spec string) (*KongVersion, error) {
 
 	return nil, fmt.Errorf("no version matching %q found in registry (known: %s)",
 		spec, strings.Join(r.sorted, ", "))
+}
+
+// ResolveForEdition turns a version specifier into a concrete KongVersion that
+// has an image for the requested edition.
+func (r *Registry) ResolveForEdition(spec, edition string) (*KongVersion, error) {
+	if edition == "" {
+		return r.Resolve(spec)
+	}
+
+	if spec == "" || spec == "latest" {
+		return r.LatestForEdition(edition)
+	}
+
+	if spec == DevelopmentVersionAlias || spec == DevelopmentEEVersionAlias {
+		kv, err := r.resolveDevelopmentAlias(spec)
+		if err != nil {
+			return nil, err
+		}
+		if !kv.HasImageForEdition(edition) {
+			return nil, fmt.Errorf("no %s image configured for Kong %s", edition, kv.Version)
+		}
+		return kv, nil
+	}
+
+	if kv, ok := r.versions[spec]; ok {
+		if !kv.HasImageForEdition(edition) {
+			return nil, fmt.Errorf("no %s image configured for Kong %s", edition, kv.Version)
+		}
+		return kv, nil
+	}
+
+	prefix := strings.TrimSuffix(spec, ".x")
+	prefix = strings.TrimSuffix(prefix, ".x")
+
+	var best string
+	for _, v := range r.sorted {
+		kv := r.versions[v]
+		if !kv.HasImageForEdition(edition) {
+			continue
+		}
+		if strings.HasPrefix(v, prefix+".") || v == prefix {
+			best = v
+		}
+	}
+	if best != "" {
+		return r.versions[best], nil
+	}
+
+	return nil, fmt.Errorf("no %s version matching %q found in registry (known: %s)",
+		edition, spec, strings.Join(r.sorted, ", "))
+}
+
+// LatestForEdition returns the newest version that has an image for the requested edition.
+func (r *Registry) LatestForEdition(edition string) (*KongVersion, error) {
+	for i := len(r.sorted) - 1; i >= 0; i-- {
+		kv := r.versions[r.sorted[i]]
+		if kv.HasImageForEdition(edition) {
+			return kv, nil
+		}
+	}
+	return nil, fmt.Errorf("no versions available for edition %q", edition)
+}
+
+func (r *Registry) resolveDevelopmentAlias(alias string) (*KongVersion, error) {
+	if len(r.sorted) == 0 {
+		return nil, fmt.Errorf("no versions available in registry")
+	}
+
+	base := r.versions[r.sorted[len(r.sorted)-1]]
+	clone := *base
+	clone.Version = alias
+	clone.AssetsVersion = base.Version
+
+	switch alias {
+	case DevelopmentVersionAlias:
+		clone.Images.OSS.Repository = DevelopmentOSSRepository
+		clone.Images.OSS.Tag = DevelopmentImageTag
+		clone.Images.EE.Repository = ""
+		clone.Images.EE.Tag = ""
+		clone.Images.EE.Platforms = nil
+	case DevelopmentEEVersionAlias:
+		clone.Images.EE.Repository = DevelopmentEERepository
+		clone.Images.EE.Tag = DevelopmentImageTag
+		clone.Images.OSS.Repository = ""
+		clone.Images.OSS.Tag = ""
+		clone.Images.OSS.Platforms = nil
+	}
+
+	return &clone, nil
 }
 
 // All returns all versions in ascending semver order.

@@ -8,6 +8,15 @@ import (
 	"github.com/spf13/viper"
 )
 
+type LoadMetadata struct {
+	ConfigFileFound       bool
+	GatewayVersionSet     bool
+	GatewayEditionSet     bool
+	GatewayImageSet       bool
+	GatewayLicensePathSet bool
+	GatewayLicenseDataSet bool
+}
+
 // DefaultConfig returns sensible defaults matching the design doc.
 func DefaultConfig() *ProjectConfig {
 	cfg := &ProjectConfig{}
@@ -28,8 +37,9 @@ func DefaultConfig() *ProjectConfig {
 
 // Load reads koda.yaml from projectRoot (or defaults if not found).
 // CLI flags are applied on top by the caller via ApplyFlags().
-func Load(projectRoot string) (*ProjectConfig, error) {
+func Load(projectRoot string) (*ProjectConfig, LoadMetadata, error) {
 	cfg := DefaultConfig()
+	meta := LoadMetadata{}
 
 	v := viper.New()
 	v.SetConfigName("koda")
@@ -39,16 +49,23 @@ func Load(projectRoot string) (*ProjectConfig, error) {
 
 	if err := v.ReadInConfig(); err != nil {
 		if _, ok := err.(viper.ConfigFileNotFoundError); ok {
-			return cfg, nil // no config file is fine — use defaults
+			return cfg, meta, nil // no config file is fine — use defaults
 		}
-		return nil, fmt.Errorf("reading koda.yaml: %w", err)
+		return nil, meta, fmt.Errorf("reading koda.yaml: %w", err)
 	}
+
+	meta.ConfigFileFound = true
+	meta.GatewayVersionSet = v.IsSet("gateway.version")
+	meta.GatewayEditionSet = v.IsSet("gateway.edition")
+	meta.GatewayImageSet = v.IsSet("gateway.image")
+	meta.GatewayLicensePathSet = v.IsSet("gateway.license_path")
+	meta.GatewayLicenseDataSet = v.IsSet("gateway.license_data")
 
 	if err := v.Unmarshal(cfg); err != nil {
-		return nil, fmt.Errorf("parsing koda.yaml: %w", err)
+		return nil, meta, fmt.Errorf("parsing koda.yaml: %w", err)
 	}
 
-	return cfg, nil
+	return cfg, meta, nil
 }
 
 // ConfigPath returns the expected path of koda.yaml for display purposes.
@@ -64,12 +81,15 @@ func ConfigExists(projectRoot string) bool {
 
 // ApplyFlags overlays explicit CLI flag values onto a loaded config.
 // Only non-zero/non-empty values are applied to avoid zero-value overwrites.
-func ApplyFlags(cfg *ProjectConfig, version, edition string, uid int) {
+func ApplyFlags(cfg *ProjectConfig, version, edition, image string, uid int) {
 	if version != "" {
 		cfg.Gateway.Version = version
 	}
 	if edition != "" {
 		cfg.Gateway.Edition = edition
+	}
+	if image != "" {
+		cfg.Gateway.Image = image
 	}
 	if uid > 0 {
 		cfg.Runtime.UID = uid
