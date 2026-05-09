@@ -117,6 +117,7 @@ export KODA_PROJECT=/path/to/my-kong-plugin
 
 Most commands share these global flags: `-C, --project`, `--kong-version`, `--kong-image`, `--edition`, `-v, --verbose`, and `--no-color`.
 `--kong-version` accepts release specs like `3.9.1.2`, wildcards like `3.9.x`, plus development aliases `dev` and `dev-ee`.
+When `--edition` is omitted, koda now follows Pongo-style version semantics: 3-part versions and wildcards infer OSS, 4-part versions and `dev-ee` infer Enterprise, and an unspecified version defaults to the latest OSS release in the registry.
 `--kong-image` and `KONG_IMAGE` mirror Pongo's custom-image workflow: koda uses the provided image as the base image, and when the selected version is not `dev` or `dev-ee` it probes the image itself to discover the effective Kong release before choosing release-backed helpers and test assets.
 For `dev` and `dev-ee`, koda reads the base image's `org.opencontainers.image.revision` label, derives a commit-specific local test image tag, and builds matching Kong dev assets automatically. `dev-ee` needs a local `kong-ee` checkout discoverable as a sibling repo or via `KODA_KONG_EE_SOURCE_DIR`.
 
@@ -154,6 +155,7 @@ KODA_KONG_EE_SOURCE_DIR=../kong-ee ./koda build --kong-version dev-ee --edition 
 
 # Pass busted arguments through
 ./koda run -- --filter='/myplugin/'
+./koda test run -- --output=gtest spec/opa
 
 # Run matrix tests serially
 ./koda test run --matrix --mode serial
@@ -170,6 +172,9 @@ KODA_KONG_EE_SOURCE_DIR=../kong-ee ./koda build --kong-version dev-ee --edition 
 # Generate a zsh completion script
 ./koda completion zsh
 ```
+
+Paths passed after `--` can use project-local paths such as `spec/opa` or `spec/01-smoke_spec.lua`.
+Koda rewrites those into the mounted container path automatically, so users do not need to know about `/custom-plugin/...`.
 
 ## Using Koda In kong-ee
 

@@ -98,3 +98,58 @@ func TestBuildKongEnvMirrorsLicenseIntoKongTestEnv(t *testing.T) {
 		t.Fatalf("expected KONG_TEST_LICENSE_DATA to be mirrored, got %q", got["KONG_TEST_LICENSE_DATA"])
 	}
 }
+
+func TestNormalizeBustedArgsRewritesProjectPaths(t *testing.T) {
+	projectPath := "/tmp/plugin"
+	args := []string{
+		"--output=gtest",
+		"spec/opa",
+		"--helper=spec/opa/helpers.lua",
+		"/tmp/plugin/spec/opa/03-spec.lua",
+		"--filter=/opa/",
+	}
+
+	got := normalizeBustedArgs(projectPath, args)
+	want := []string{
+		"--output=gtest",
+		"/custom-plugin/spec/opa",
+		"--helper=/custom-plugin/spec/opa/helpers.lua",
+		"/custom-plugin/spec/opa/03-spec.lua",
+		"--filter=/opa/",
+	}
+
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("unexpected normalized args\nwant: %q\n got: %q", want, got)
+	}
+}
+
+func TestNormalizeBustedArgsKeepsNonProjectPaths(t *testing.T) {
+	projectPath := "/tmp/plugin"
+	args := []string{
+		"--helper",
+		"/custom-plugin/spec/helpers.lua",
+		"../shared/spec.lua",
+		"--tags=smoke",
+	}
+
+	got := normalizeBustedArgs(projectPath, args)
+	want := []string{
+		"--helper",
+		"/custom-plugin/spec/helpers.lua",
+		"../shared/spec.lua",
+		"--tags=smoke",
+	}
+
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("unexpected normalized args\nwant: %q\n got: %q", want, got)
+	}
+}
+
+func TestShellJoinArgsQuotesSpecialCharacters(t *testing.T) {
+	args := []string{"--filter=/opa/", "spec/opa/it's_spec.lua"}
+	got := shellJoinArgs(args)
+	want := `'--filter=/opa/' 'spec/opa/it'"'"'s_spec.lua'`
+	if got != want {
+		t.Fatalf("expected %q, got %q", want, got)
+	}
+}

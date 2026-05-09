@@ -257,7 +257,7 @@ func (e *Environment) RunTests(ctx context.Context, projectPath string, bustedAr
 	if specDir == "" {
 		specDir = "spec"
 	}
-	containerSpecDir := "/custom-plugin/" + specDir
+	containerSpecDir := projectRelativePathToContainerPath(specDir)
 
 	setupTestConf := strings.Join([]string{
 		"tmp_conf=/tmp/koda_kong_tests.conf",
@@ -270,18 +270,18 @@ func (e *Environment) RunTests(ctx context.Context, projectPath string, bustedAr
 		"export KONG_SPEC_TEST_CONF_PATH=$tmp_conf",
 	}, " && ")
 
-	cmd := []string{"bash", "-c", setupTestConf + " && cd /kong && bin/busted --output=gtest " + containerSpecDir}
+	testArgs := []string{"--output=gtest", containerSpecDir}
 
-	helperPath := filepath.Join(projectPath, "spec", "helpers.lua")
+	helperPath := filepath.Join(projectPath, filepath.FromSlash(specDir), "helpers.lua")
 	if _, err := os.Stat(helperPath); err == nil {
-		cmd = []string{"bash", "-c", setupTestConf + " && cd /kong && bin/busted --helper=/custom-plugin/spec/helpers.lua --output=gtest " + containerSpecDir}
+		testArgs = append([]string{"--helper=" + projectRelativePathToContainerPath(filepath.ToSlash(filepath.Join(specDir, "helpers.lua")))}, testArgs...)
 	}
 
 	if len(bustedArgs) > 0 {
-		// Join the busted arguments into a single shell command string.
-		argStr := strings.Join(bustedArgs, " ")
-		cmd = []string{"bash", "-c", setupTestConf + " && cd /kong && bin/busted " + argStr}
+		testArgs = normalizeBustedArgs(projectPath, bustedArgs)
 	}
+
+	cmd := []string{"bash", "-c", setupTestConf + " && cd /kong && bin/busted " + shellJoinArgs(testArgs)}
 
 	log.Info("Running tests", "kong", e.kv.Version)
 	log.Debugf("Command: %s", strings.Join(cmd, " "))
@@ -336,6 +336,105 @@ func (e *Environment) RunTests(ctx context.Context, projectPath string, bustedAr
 		}
 	}
 	return nil
+}
+
+func normalizeBustedArgs(projectPath string, args []string) []string {
+	normalized := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+
+		switch {
+		case arg == "--helper" && i+1 < len(args):
+			normalized = append(normalized, arg)
+			i++
+			helperArg := args[i]
+			if mapped, ok := projectArgToContainerPath(projectPath, helperArg); ok {
+				helperArg = mapped
+			}
+			normalized = append(normalized, helperArg)
+			continue
+		case strings.HasPrefix(arg, "--helper="):
+			helperArg := strings.TrimPrefix(arg, "--helper=")
+			if mapped, ok := projectArgToContainerPath(projectPath, helperArg); ok {
+				arg = "--helper=" + mapped
+			}
+		default:
+			if mapped, ok := projectArgToContainerPath(projectPath, arg); ok {
+				arg = mapped
+			}
+		}
+
+		normalized = append(normalized, arg)
+	}
+	return normalized
+}
+
+func projectArgToContainerPath(projectPath, arg string) (string, bool) {
+	if arg == "" || strings.HasPrefix(arg, "-") {
+		return "", false
+	}
+
+	if arg == "/custom-plugin" || strings.HasPrefix(arg, "/custom-plugin/") {
+		return arg, true
+	}
+
+	if filepath.IsAbs(arg) {
+		return hostPathToContainerPath(projectPath, arg)
+	}
+
+	cleaned := filepath.Clean(arg)
+	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+
+	if strings.ContainsAny(arg, "*?[") {
+		return projectRelativePathToContainerPath(arg), true
+	}
+
+	if cleaned == "." || strings.Contains(filepath.ToSlash(cleaned), "/") {
+		return projectRelativePathToContainerPath(cleaned), true
+	}
+
+	candidate := filepath.Join(projectPath, cleaned)
+	if _, err := os.Stat(candidate); err == nil {
+		return projectRelativePathToContainerPath(cleaned), true
+	}
+
+	return "", false
+}
+
+func hostPathToContainerPath(projectPath, hostPath string) (string, bool) {
+	rel, err := filepath.Rel(filepath.Clean(projectPath), filepath.Clean(hostPath))
+	if err != nil {
+		return "", false
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return projectRelativePathToContainerPath(rel), true
+}
+
+func projectRelativePathToContainerPath(rel string) string {
+	cleaned := filepath.Clean(rel)
+	if cleaned == "." {
+		return "/custom-plugin"
+	}
+	return "/custom-plugin/" + filepath.ToSlash(cleaned)
+}
+
+func shellJoinArgs(args []string) string {
+	quoted := make([]string, 0, len(args))
+	for _, arg := range args {
+		quoted = append(quoted, shellQuoteArg(arg))
+	}
+	return strings.Join(quoted, " ")
+}
+
+func shellQuoteArg(arg string) string {
+	if arg == "" {
+		return "''"
+	}
+	return "'" + strings.ReplaceAll(arg, "'", "'\"'\"'") + "'"
 }
 
 // Down removes all containers and the network. No files left on host.

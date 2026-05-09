@@ -108,7 +108,7 @@ func setup() (*env, error) {
 	}
 
 	// Load config
-	cfg, err := config.Load(projectPath)
+	cfg, loadMeta, err := config.Load(projectPath)
 	if err != nil {
 		return nil, fmt.Errorf("loading config: %w", err)
 	}
@@ -169,27 +169,132 @@ func setup() (*env, error) {
 		return nil, err
 	}
 
+	if err := normalizeGatewayConfig(cfg, loadMeta, registry, cli); err != nil {
+		return nil, err
+	}
+
 	return &env{cli: cli, cfg: cfg, registry: registry, projectPath: projectPath, versionsDir: runtimeVersionsDir}, nil
+}
+
+func normalizeGatewayConfig(cfg *config.ProjectConfig, meta config.LoadMetadata, registry *versions.Registry, cli *dockerclient.Client) error {
+	versionExplicit := flagKongVersion != "" || meta.GatewayVersionSet
+	editionExplicit := flagEdition != "" || meta.GatewayEditionSet
+	imageExplicit := flagKongImage != "" || strings.TrimSpace(os.Getenv("KONG_IMAGE")) != "" || meta.GatewayImageSet
+
+	if !versionExplicit {
+		switch {
+		case imageExplicit:
+			cfg.Gateway.Version = ""
+		case editionExplicit && cfg.Gateway.Edition == "enterprise":
+			kv, err := registry.LatestForEdition("enterprise")
+			if err != nil {
+				return err
+			}
+			cfg.Gateway.Version = kv.Version
+		default:
+			kv, err := registry.LatestForEdition("oss")
+			if err != nil {
+				return err
+			}
+			cfg.Gateway.Version = kv.Version
+		}
+	}
+
+	if !editionExplicit {
+		edition, err := inferGatewayEdition(cfg, registry, cli)
+		if err != nil {
+			return err
+		}
+		cfg.Gateway.Edition = edition
+	}
+
+	if cfg.Gateway.Edition == "" {
+		cfg.Gateway.Edition = "oss"
+	}
+
+	return nil
+}
+
+func inferGatewayEdition(cfg *config.ProjectConfig, registry *versions.Registry, cli *dockerclient.Client) (string, error) {
+	if cfg.Gateway.Image != "" && cfg.Gateway.Version != versions.DevelopmentVersionAlias && cfg.Gateway.Version != versions.DevelopmentEEVersionAlias {
+		imageVersion, err := builder.ResolveImageVersion(context.Background(), cli, cfg.Gateway.Image, resolveGatewayLicense(cfg))
+		if err != nil {
+			return "", fmt.Errorf("reading Kong version from gateway image %s: %w", cfg.Gateway.Image, err)
+		}
+		if kv, err := registry.Resolve(imageVersion); err == nil {
+			if kv.HasImageForEdition("oss") && !kv.HasImageForEdition("enterprise") {
+				return "oss", nil
+			}
+			if kv.HasImageForEdition("enterprise") && !kv.HasImageForEdition("oss") {
+				return "enterprise", nil
+			}
+		}
+		return inferEditionFromVersionSpec(imageVersion), nil
+	}
+
+	if cfg.Gateway.Version == "" || cfg.Gateway.Version == "latest" {
+		return "oss", nil
+	}
+
+	if strings.HasSuffix(cfg.Gateway.Version, ".x") {
+		return inferEditionFromVersionSpec(cfg.Gateway.Version), nil
+	}
+
+	if cfg.Gateway.Version == versions.DevelopmentVersionAlias || cfg.Gateway.Version == versions.DevelopmentEEVersionAlias {
+		return inferEditionFromVersionSpec(cfg.Gateway.Version), nil
+	}
+
+	if kv, err := registry.Resolve(cfg.Gateway.Version); err == nil {
+		if kv.HasImageForEdition("oss") && !kv.HasImageForEdition("enterprise") {
+			return "oss", nil
+		}
+		if kv.HasImageForEdition("enterprise") && !kv.HasImageForEdition("oss") {
+			return "enterprise", nil
+		}
+	}
+
+	return inferEditionFromVersionSpec(cfg.Gateway.Version), nil
+}
+
+func inferEditionFromVersionSpec(spec string) string {
+	switch spec {
+	case "", "latest", versions.DevelopmentVersionAlias:
+		return "oss"
+	case versions.DevelopmentEEVersionAlias:
+		return "enterprise"
+	}
+
+	if strings.HasSuffix(spec, ".x") {
+		if strings.Count(spec, ".") >= 3 {
+			return "enterprise"
+		}
+		return "oss"
+	}
+
+	if strings.Count(spec, ".") >= 3 {
+		return "enterprise"
+	}
+	return "oss"
 }
 
 func (e *env) resolveVersion() (*versions.KongVersion, error) {
 	if e.cfg.Gateway.Image != "" {
 		if e.cfg.Gateway.Version == versions.DevelopmentVersionAlias || e.cfg.Gateway.Version == versions.DevelopmentEEVersionAlias {
-			return e.registry.Resolve(e.cfg.Gateway.Version)
+			return e.registry.ResolveForEdition(e.cfg.Gateway.Version, e.cfg.Gateway.Edition)
 		}
 
 		imageVersion, err := builder.ResolveImageVersion(context.Background(), e.cli, e.cfg.Gateway.Image, resolveGatewayLicense(e.cfg))
 		if err != nil {
 			return nil, fmt.Errorf("reading Kong version from gateway image %s: %w", e.cfg.Gateway.Image, err)
 		}
-		kv, err := e.registry.Resolve(imageVersion)
+		kv, err := e.registry.ResolveForEdition(imageVersion, e.cfg.Gateway.Edition)
 		if err != nil {
 			return nil, fmt.Errorf("gateway image %s reports unsupported Kong version %q: %w", e.cfg.Gateway.Image, imageVersion, err)
 		}
 		log.Infof("Custom Kong image %s reports Kong %s", e.cfg.Gateway.Image, imageVersion)
 		return kv, nil
 	}
-	return e.registry.Resolve(e.cfg.Gateway.Version)
+	return e.registry.ResolveForEdition(e.cfg.Gateway.Version, e.cfg.Gateway.Edition)
 }
 
 func resolveGatewayLicense(cfg *config.ProjectConfig) string {
@@ -876,9 +981,10 @@ func newInitCmd() *cobra.Command {
 project: "my-kong-plugin"
 
 gateway:
-  version: "3.9.0.0"
-  edition: "enterprise"
-	# image: "kong-ee:local"
+  version: "3.9.0"
+  # edition is optional; 3-part versions infer oss, 4-part versions infer enterprise.
+  # edition: "oss"
+  # image: "kong-ee:local"
   # license_path: "./license.json"
 
 services:
@@ -898,7 +1004,7 @@ output:
 			if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
 				return fmt.Errorf("writing koda.yaml: %w", err)
 			}
-			log.Success("Created %s", configPath)
+			log.Success("Created koda.yaml", "path", configPath)
 
 			// Add .koda/vendor to .gitignore
 			gitignorePath := filepath.Join(projectPath, ".gitignore")

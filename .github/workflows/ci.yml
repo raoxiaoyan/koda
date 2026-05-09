@@ -73,11 +73,11 @@ jobs:
           ./bin/koda tail -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0 --file /etc/os-release -n 20 | grep '^NAME='
 
       - name: Smoke run
-        run: ./bin/koda run -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0 --auto-up=false -- --output=gtest /custom-plugin/spec/01-smoke_spec.lua
+        run: ./bin/koda run -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0 --auto-up=false -- --output=gtest spec/01-smoke_spec.lua
 
       - name: Smoke down
         if: always()
         run: ./bin/koda down -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0
 
       - name: Smoke test run
-        run: ./bin/koda test run -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0 -- --output=gtest /custom-plugin/spec/01-smoke_spec.lua
+        run: ./bin/koda test run -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0 -- --output=gtest spec/01-smoke_spec.lua

@@ -251,6 +251,67 @@ func (r *Registry) Resolve(spec string) (*KongVersion, error) {
 		spec, strings.Join(r.sorted, ", "))
 }
 
+// ResolveForEdition turns a version specifier into a concrete KongVersion that
+// has an image for the requested edition.
+func (r *Registry) ResolveForEdition(spec, edition string) (*KongVersion, error) {
+	if edition == "" {
+		return r.Resolve(spec)
+	}
+
+	if spec == "" || spec == "latest" {
+		return r.LatestForEdition(edition)
+	}
+
+	if spec == DevelopmentVersionAlias || spec == DevelopmentEEVersionAlias {
+		kv, err := r.resolveDevelopmentAlias(spec)
+		if err != nil {
+			return nil, err
+		}
+		if !kv.HasImageForEdition(edition) {
+			return nil, fmt.Errorf("no %s image configured for Kong %s", edition, kv.Version)
+		}
+		return kv, nil
+	}
+
+	if kv, ok := r.versions[spec]; ok {
+		if !kv.HasImageForEdition(edition) {
+			return nil, fmt.Errorf("no %s image configured for Kong %s", edition, kv.Version)
+		}
+		return kv, nil
+	}
+
+	prefix := strings.TrimSuffix(spec, ".x")
+	prefix = strings.TrimSuffix(prefix, ".x")
+
+	var best string
+	for _, v := range r.sorted {
+		kv := r.versions[v]
+		if !kv.HasImageForEdition(edition) {
+			continue
+		}
+		if strings.HasPrefix(v, prefix+".") || v == prefix {
+			best = v
+		}
+	}
+	if best != "" {
+		return r.versions[best], nil
+	}
+
+	return nil, fmt.Errorf("no %s version matching %q found in registry (known: %s)",
+		edition, spec, strings.Join(r.sorted, ", "))
+}
+
+// LatestForEdition returns the newest version that has an image for the requested edition.
+func (r *Registry) LatestForEdition(edition string) (*KongVersion, error) {
+	for i := len(r.sorted) - 1; i >= 0; i-- {
+		kv := r.versions[r.sorted[i]]
+		if kv.HasImageForEdition(edition) {
+			return kv, nil
+		}
+	}
+	return nil, fmt.Errorf("no versions available for edition %q", edition)
+}
+
 func (r *Registry) resolveDevelopmentAlias(alias string) (*KongVersion, error) {
 	if len(r.sorted) == 0 {
 		return nil, fmt.Errorf("no versions available in registry")
