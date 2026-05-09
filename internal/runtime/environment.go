@@ -298,7 +298,9 @@ func (e *Environment) RunTests(ctx context.Context, projectPath string, bustedAr
 		return fmt.Errorf("starting test container: %w", err)
 	}
 
-	io.Copy(os.Stdout, out.Reader) //nolint:errcheck
+	if _, err := stdcopy.StdCopy(os.Stdout, os.Stderr, out.Reader); err != nil && !strings.Contains(err.Error(), "use of closed network connection") {
+		return fmt.Errorf("streaming test output: %w", err)
+	}
 
 	statusCh, errCh := e.cli.ContainerWait(ctx, resp.ID, container.WaitConditionNotRunning)
 	select {
@@ -319,21 +321,24 @@ func (e *Environment) RunTests(ctx context.Context, projectPath string, bustedAr
 // The test image (koda/kong:x.y.z-test) is preserved in Docker's image cache.
 func (e *Environment) Down(ctx context.Context) error {
 	log.Info("Tearing down", "ns", e.ns.Base)
-	for _, svc := range []string{"postgres", "redis", "migrations", "test-run", "shell"} {
-		name := e.ns.ContainerName(svc)
-		if err := e.removeContainer(ctx, name); err == nil {
-			log.Step("Removed %s", name)
-		}
+	removed, err := e.removeNamespaceContainers(ctx)
+	if err != nil {
+		log.Warnf("Could not fully remove namespace containers: %v", err)
+	}
+	for _, name := range removed {
+		log.Step("Removed %s", name)
 	}
 	if err := RemoveNetwork(ctx, e.cli, e.ns); err != nil {
 		log.Warnf("Could not remove network: %v", err)
 	} else {
 		log.Step("Removed network %s", e.ns.NetworkName())
 	}
-	if err := e.removeRuntimeVolume(ctx); err != nil {
-		log.Warnf("Could not remove runtime volume %s: %v", e.runtimeVolumeName(), err)
-	} else {
-		log.Step("Removed runtime volume %s", e.runtimeVolumeName())
+	removedVolumes, err := e.removeNamespaceVolumes(ctx)
+	if err != nil {
+		log.Warnf("Could not fully remove namespace volumes: %v", err)
+	}
+	for _, name := range removedVolumes {
+		log.Step("Removed volume %s", name)
 	}
 	log.Success("Environment cleaned up")
 	return nil
@@ -876,6 +881,87 @@ func (e *Environment) removeContainer(ctx context.Context, name string) error {
 	timeout := 5
 	e.cli.ContainerStop(ctx, name, container.StopOptions{Timeout: &timeout}) //nolint:errcheck
 	return e.cli.ContainerRemove(ctx, name, container.RemoveOptions{Force: true})
+}
+
+func (e *Environment) removeNamespaceContainers(ctx context.Context) ([]string, error) {
+	containers, err := e.cli.ContainerList(ctx, container.ListOptions{All: true})
+	if err != nil {
+		return nil, err
+	}
+
+	prefix := e.ns.Base + "-"
+	var removed []string
+	var removeErrs []string
+	seen := make(map[string]struct{})
+
+	for _, ctr := range containers {
+		name, ok := matchingNamespaceContainerName(ctr.Names, prefix)
+		if !ok {
+			continue
+		}
+		if _, exists := seen[name]; exists {
+			continue
+		}
+		seen[name] = struct{}{}
+
+		if err := e.removeContainer(ctx, name); err != nil {
+			if !dockerclient.IsErrNotFound(err) {
+				removeErrs = append(removeErrs, fmt.Sprintf("%s: %v", name, err))
+			}
+			continue
+		}
+		removed = append(removed, name)
+	}
+
+	if len(removeErrs) > 0 {
+		return removed, fmt.Errorf(strings.Join(removeErrs, "; "))
+	}
+	return removed, nil
+}
+
+func (e *Environment) removeNamespaceVolumes(ctx context.Context) ([]string, error) {
+	volumes, err := e.cli.VolumeList(ctx, dockervolume.ListOptions{})
+	if err != nil {
+		return nil, err
+	}
+
+	prefix := e.ns.Base + "-"
+	var removed []string
+	var removeErrs []string
+	seen := make(map[string]struct{})
+
+	for _, vol := range volumes.Volumes {
+		if vol == nil || !strings.HasPrefix(vol.Name, prefix) {
+			continue
+		}
+		if _, exists := seen[vol.Name]; exists {
+			continue
+		}
+		seen[vol.Name] = struct{}{}
+
+		if err := e.cli.VolumeRemove(ctx, vol.Name, true); err != nil {
+			if !dockerclient.IsErrNotFound(err) {
+				removeErrs = append(removeErrs, fmt.Sprintf("%s: %v", vol.Name, err))
+			}
+			continue
+		}
+		removed = append(removed, vol.Name)
+	}
+
+	if len(removeErrs) > 0 {
+		return removed, fmt.Errorf(strings.Join(removeErrs, "; "))
+	}
+	return removed, nil
+}
+
+func matchingNamespaceContainerName(names []string, prefix string) (string, bool) {
+	for _, name := range names {
+		trimmed := strings.TrimPrefix(name, "/")
+		if strings.HasPrefix(trimmed, prefix) {
+			return trimmed, true
+		}
+	}
+	return "", false
 }
 
 func (e *Environment) fetchContainerLogs(containerID string) string {
