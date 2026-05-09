@@ -13,7 +13,7 @@ type ProjectConfig struct {
 
 	// KodaVersionsDir sets the path to koda's versions/ directory.
 	// Equivalent to KODA_VERSIONS_DIR env var.
-	// Priority: env KODA_VERSIONS_DIR > koda.yaml > auto-detect
+	// Priority: env KODA_VERSIONS_DIR > koda.yaml > auto-detect > embedded
 	KodaVersionsDir string `yaml:"koda_versions_dir" mapstructure:"koda_versions_dir"`
 
 	Gateway       GatewayConfig       `yaml:"gateway"       mapstructure:"gateway"`
@@ -98,10 +98,10 @@ type ServicesConfig struct {
 
 // CustomService is a user-defined dependency container.
 type CustomService struct {
-	Name        string            `yaml:"name"        mapstructure:"name"`
-	Image       string            `yaml:"image"       mapstructure:"image"`
-	Alias       string            `yaml:"alias"       mapstructure:"alias"`
-	Env         map[string]string `yaml:"env"         mapstructure:"env"`
+	Name        string             `yaml:"name"        mapstructure:"name"`
+	Image       string             `yaml:"image"       mapstructure:"image"`
+	Alias       string             `yaml:"alias"       mapstructure:"alias"`
+	Env         map[string]string  `yaml:"env"         mapstructure:"env"`
 	Healthcheck *HealthcheckConfig `yaml:"healthcheck" mapstructure:"healthcheck"`
 }
 
@@ -119,9 +119,9 @@ type HTTPHealthcheck struct {
 
 // KongEnvConfig holds extra environment variables injected into Kong containers.
 type KongEnvConfig struct {
-	Env          map[string]string `yaml:"env"             mapstructure:"env"`
-	ConfFile     string            `yaml:"conf_file"       mapstructure:"conf_file"`
-	NginxTemplate string           `yaml:"nginx_template"  mapstructure:"nginx_template"`
+	Env           map[string]string `yaml:"env"             mapstructure:"env"`
+	ConfFile      string            `yaml:"conf_file"       mapstructure:"conf_file"`
+	NginxTemplate string            `yaml:"nginx_template"  mapstructure:"nginx_template"`
 }
 
 // TestConfig describes how to run the test suite.

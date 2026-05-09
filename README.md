@@ -68,13 +68,13 @@ sh build.sh
 
 Project metadata used by local builds and release automation lives in `.koda.env`.
 If you change the repository owner, repository name, tap repository, or default local version there, `build.sh`, the release workflow, and `koda version` will pick it up.
+The built-in `versions/` registry and per-version assets are embedded into the binary; set `KODA_VERSIONS_DIR` only if you want to override them with an external directory.
 
 ## Quick Start
 
 ```bash
 # Point to your plugin project
 export KODA_PROJECT=/path/to/my-kong-plugin
-export KODA_VERSIONS_DIR=/path/to/koda/versions
 
 # Check your environment
 ./koda doctor
@@ -205,7 +205,7 @@ output:
 | Variable | Description |
 |------|------|
 | `KODA_PROJECT` | Plugin project directory (alternative to `-C`) |
-| `KODA_VERSIONS_DIR` | Path to the `versions/` directory |
+| `KODA_VERSIONS_DIR` | Optional override path to an external `versions/` directory |
 | `KONG_LICENSE_DATA` | Enterprise license |
 | `DOCKER_HOST` | Docker socket (auto-detected) |
 

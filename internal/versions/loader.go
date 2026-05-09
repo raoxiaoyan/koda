@@ -2,12 +2,23 @@ package versions
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
+	pathpkg "path"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
+	kodaassets "github.com/kong/koda"
+	"github.com/kong/koda/internal/buildinfo"
 	"gopkg.in/yaml.v3"
+)
+
+var (
+	embeddedDirOnce sync.Once
+	embeddedDir     string
+	embeddedDirErr  error
 )
 
 // Registry holds all known Kong versions loaded from versions/*.yaml
@@ -17,8 +28,47 @@ type Registry struct {
 }
 
 // LoadRegistry reads all *.yaml files from the given directory and builds a Registry.
-// The versionsDir is typically the "versions/" directory at the project root.
+// If versionsDir is empty, it falls back to the embedded versions/ directory.
 func LoadRegistry(versionsDir string) (*Registry, error) {
+	if versionsDir == "" {
+		return loadRegistryFS(kodaassets.VersionsFS(), ".")
+	}
+	return loadRegistryDir(versionsDir)
+}
+
+// EnsureDir returns a filesystem path to a usable versions directory.
+// When versionsDir is empty, it materializes the embedded versions/ tree into a cache directory.
+func EnsureDir(versionsDir string) (string, error) {
+	if versionsDir != "" {
+		return versionsDir, nil
+	}
+
+	embeddedDirOnce.Do(func() {
+		cacheRoot, err := os.UserCacheDir()
+		if err != nil || cacheRoot == "" {
+			cacheRoot = os.TempDir()
+		}
+
+		cacheKey := sanitizeCacheKey(buildinfo.Version)
+		if buildinfo.Commit != "" {
+			cacheKey += "-" + sanitizeCacheKey(buildinfo.Commit)
+		}
+
+		targetDir := filepath.Join(cacheRoot, "koda", "embedded-versions", cacheKey)
+		if err := exportFS(kodaassets.VersionsFS(), ".", targetDir); err != nil {
+			embeddedDirErr = err
+			return
+		}
+		embeddedDir = targetDir
+	})
+
+	if embeddedDirErr != nil {
+		return "", embeddedDirErr
+	}
+	return embeddedDir, nil
+}
+
+func loadRegistryDir(versionsDir string) (*Registry, error) {
 	entries, err := os.ReadDir(versionsDir)
 	if err != nil {
 		return nil, fmt.Errorf("cannot read versions directory %q: %w", versionsDir, err)
@@ -31,7 +81,7 @@ func LoadRegistry(versionsDir string) (*Registry, error) {
 			continue
 		}
 		path := filepath.Join(versionsDir, entry.Name())
-		kv, err := loadOne(path)
+		kv, err := loadOneFile(path)
 		if err != nil {
 			return nil, fmt.Errorf("loading %s: %w", path, err)
 		}
@@ -39,18 +89,55 @@ func LoadRegistry(versionsDir string) (*Registry, error) {
 		r.sorted = append(r.sorted, kv.Version)
 	}
 
-	sort.Slice(r.sorted, func(i, j int) bool {
-		return compareSemver(r.sorted[i], r.sorted[j]) < 0
-	})
-
+	sortRegistry(r)
 	return r, nil
 }
 
-func loadOne(path string) (*KongVersion, error) {
+func loadRegistryFS(fsys fs.FS, root string) (*Registry, error) {
+	entries, err := fs.ReadDir(fsys, root)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read embedded versions directory: %w", err)
+	}
+
+	r := &Registry{versions: make(map[string]*KongVersion)}
+
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".yaml") {
+			continue
+		}
+		path := entry.Name()
+		if root != "." {
+			path = pathpkg.Join(root, entry.Name())
+		}
+		kv, err := loadOneFS(fsys, path)
+		if err != nil {
+			return nil, fmt.Errorf("loading %s: %w", path, err)
+		}
+		r.versions[kv.Version] = kv
+		r.sorted = append(r.sorted, kv.Version)
+	}
+
+	sortRegistry(r)
+	return r, nil
+}
+
+func loadOneFile(path string) (*KongVersion, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
+	return unmarshalVersion(path, data)
+}
+
+func loadOneFS(fsys fs.FS, path string) (*KongVersion, error) {
+	data, err := fs.ReadFile(fsys, path)
+	if err != nil {
+		return nil, err
+	}
+	return unmarshalVersion(path, data)
+}
+
+func unmarshalVersion(path string, data []byte) (*KongVersion, error) {
 	var kv KongVersion
 	if err := yaml.Unmarshal(data, &kv); err != nil {
 		return nil, err
@@ -59,6 +146,65 @@ func loadOne(path string) (*KongVersion, error) {
 		return nil, fmt.Errorf("missing 'version' field in %s", path)
 	}
 	return &kv, nil
+}
+
+func sortRegistry(r *Registry) {
+	sort.Slice(r.sorted, func(i, j int) bool {
+		return compareSemver(r.sorted[i], r.sorted[j]) < 0
+	})
+}
+
+func exportFS(fsys fs.FS, root, targetDir string) error {
+	return fs.WalkDir(fsys, root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+
+		if path == "." {
+			return os.MkdirAll(targetDir, 0755)
+		}
+
+		dest := filepath.Join(targetDir, filepath.FromSlash(path))
+		if d.IsDir() {
+			return os.MkdirAll(dest, 0755)
+		}
+
+		data, err := fs.ReadFile(fsys, path)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
+			return err
+		}
+		return os.WriteFile(dest, data, 0644)
+	})
+}
+
+func sanitizeCacheKey(value string) string {
+	if value == "" {
+		return "dev"
+	}
+
+	var builder strings.Builder
+	for _, r := range value {
+		switch {
+		case r >= 'a' && r <= 'z':
+			builder.WriteRune(r)
+		case r >= 'A' && r <= 'Z':
+			builder.WriteRune(r)
+		case r >= '0' && r <= '9':
+			builder.WriteRune(r)
+		case r == '.', r == '-', r == '_':
+			builder.WriteRune(r)
+		default:
+			builder.WriteRune('_')
+		}
+	}
+
+	if builder.Len() == 0 {
+		return "dev"
+	}
+	return builder.String()
 }
 
 // Resolve turns a version specifier into a concrete KongVersion.

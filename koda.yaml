@@ -9,7 +9,8 @@ project: "my-kong-plugin"
 # Plugin project directory (equivalent to the -C flag or KODA_PROJECT environment variable)
 # koda_project: "/path/to/my-kong-plugin"
 
-# koda versions/ directory path (equivalent to the KODA_VERSIONS_DIR environment variable)
+# Optional external koda versions/ directory path (equivalent to the KODA_VERSIONS_DIR environment variable)
+# Released binaries already embed the built-in versions registry and per-version assets.
 # koda_versions_dir: "/path/to/koda/versions"
 
 gateway:

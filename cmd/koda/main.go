@@ -125,22 +125,37 @@ func setup() (*env, error) {
 
 	config.ApplyFlags(cfg, flagKongVersion, flagEdition, 0)
 
-	// Resolve versions dir: env KODA_VERSIONS_DIR > koda.yaml koda_versions_dir > auto-detect
+	// Resolve versions dir: env KODA_VERSIONS_DIR > koda.yaml koda_versions_dir > auto-detect > embedded
 	versionsDir := os.Getenv("KODA_VERSIONS_DIR")
+	explicitVersionsDir := versionsDir != ""
 	if versionsDir == "" && cfg.KodaVersionsDir != "" {
 		versionsDir = cfg.KodaVersionsDir
+		explicitVersionsDir = true
 		log.Debugf("Versions dir from koda.yaml: %s", versionsDir)
 	}
 	if versionsDir == "" {
 		versionsDir, err = findVersionsDir(projectPath)
 		if err != nil {
-			return nil, err
+			log.Debug("Versions dir not found on disk, using embedded versions registry")
+			versionsDir = ""
 		}
 	}
 
 	registry, err := versions.LoadRegistry(versionsDir)
 	if err != nil {
-		return nil, fmt.Errorf("loading version registry from %s: %w", versionsDir, err)
+		source := versionsDir
+		if source == "" {
+			source = "embedded registry"
+		}
+		return nil, fmt.Errorf("loading version registry from %s: %w", source, err)
+	}
+
+	runtimeVersionsDir, err := versions.EnsureDir(versionsDir)
+	if err != nil {
+		return nil, fmt.Errorf("preparing versions directory: %w", err)
+	}
+	if versionsDir == "" && !explicitVersionsDir {
+		log.Debugf("Embedded versions materialized at %s", runtimeVersionsDir)
 	}
 
 	cli, err := runtime.NewDockerClient()
@@ -148,7 +163,7 @@ func setup() (*env, error) {
 		return nil, err
 	}
 
-	return &env{cli: cli, cfg: cfg, registry: registry, projectPath: projectPath, versionsDir: versionsDir}, nil
+	return &env{cli: cli, cfg: cfg, registry: registry, projectPath: projectPath, versionsDir: runtimeVersionsDir}, nil
 }
 
 func (e *env) resolveVersion() (*versions.KongVersion, error) {
