@@ -4,12 +4,15 @@ package builder
 import (
 	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	_ "embed"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
+	pathpkg "path"
 	"path/filepath"
 	"strings"
 
@@ -24,6 +27,16 @@ import (
 //
 //go:embed Dockerfile.test
 var dockerfile []byte
+
+const pongoArchiveURL = "https://codeload.github.com/Kong/kong-pongo/tar.gz/refs/heads/master"
+
+const pongoAssetsDockerfile = `ARG KONG_BASE
+FROM ${KONG_BASE}
+
+USER root
+COPY --chown=kong:kong kong /kong
+WORKDIR /kong
+`
 
 // TestImageTag returns the local image tag for the koda test image.
 // e.g. "kong:3.7.1" → "koda/kong:3.7.1-test"
@@ -63,10 +76,40 @@ func EnsureTestImage(ctx context.Context, cli *dockerclient.Client, baseImage, t
 	return buildImage(ctx, cli, baseImage, testAssetsImage, testImage, dockerfilePath, false)
 }
 
-// BuildTestImage builds the test image explicitly (called by koda build / koda up --rebuild).
+// BuildTestImage builds the test image explicitly (called by koda build).
 // dockerfilePath: "" means use embedded Dockerfile.
 func BuildTestImage(ctx context.Context, cli *dockerclient.Client, baseImage, testAssetsImage, testImage, dockerfilePath string, noCache bool) error {
 	return buildImage(ctx, cli, baseImage, testAssetsImage, testImage, dockerfilePath, noCache)
+}
+
+// BuildPongoAssetsImage builds a local kong/kong-test-assets:<version>-style image
+// from the upstream kong-pongo repository for the requested Kong version.
+func BuildPongoAssetsImage(ctx context.Context, cli *dockerclient.Client, baseImage, kongVersion, targetImage string, noCache bool) error {
+	buildCtx, err := buildPongoAssetsContext(ctx, kongVersion)
+	if err != nil {
+		return err
+	}
+
+	resp, err := cli.ImageBuild(ctx, buildCtx, types.ImageBuildOptions{
+		Tags:       []string{targetImage},
+		Dockerfile: "Dockerfile",
+		BuildArgs: map[string]*string{
+			"KONG_BASE": &baseImage,
+		},
+		Remove:  true,
+		NoCache: noCache,
+	})
+	if err != nil {
+		return fmt.Errorf("docker build pongo assets image: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if err := streamBuildOutput(resp.Body); err != nil {
+		return fmt.Errorf("building pongo assets image failed: %w", err)
+	}
+
+	log.Success("Pongo assets image built", "image", targetImage)
+	return nil
 }
 
 // ExportDockerfile writes a Dockerfile.test template to destPath,
@@ -142,14 +185,49 @@ func buildImage(ctx context.Context, cli *dockerclient.Client, baseImage, testAs
 	defer resp.Body.Close()
 
 	if err := streamBuildOutput(resp.Body); err != nil {
-		return fmt.Errorf("build failed: %w\n"+
-			"  To debug manually:\n"+
-			"    docker build --build-arg KONG_BASE_IMAGE=%s --build-arg KONG_TEST_ASSETS_IMAGE=%s -t %s -f internal/builder/Dockerfile.test .",
-			err, baseImage, testAssetsImage, testImage)
+		return formatBuildError(err, baseImage, testAssetsImage, testImage)
 	}
 
 	log.Success("Test image built", "image", testImage)
 	return nil
+}
+
+func formatBuildError(err error, baseImage, testAssetsImage, testImage string) error {
+	message := fmt.Sprintf("build failed: %v\n"+
+		"  To debug manually:\n"+
+		"    docker build --build-arg KONG_BASE_IMAGE=%s --build-arg KONG_TEST_ASSETS_IMAGE=%s -t %s -f internal/builder/Dockerfile.test .",
+		err, baseImage, testAssetsImage, testImage)
+
+	if hint := pongoRetryHint(err, testAssetsImage); hint != "" {
+		message += "\n  Tip: " + hint
+	}
+
+	return fmt.Errorf("%s", message)
+}
+
+func pongoRetryHint(err error, testAssetsImage string) string {
+	if !isMissingTestAssetsError(err, testAssetsImage) {
+		return ""
+	}
+
+	version := strings.TrimPrefix(testAssetsImage, "kong/kong-test-assets:")
+	if version == "" || version == testAssetsImage {
+		return "try `koda build --pongo` to build the local kong/kong-test-assets image, then retry"
+	}
+
+	return fmt.Sprintf("try `koda build --pongo --kong-version %s` to build the local %s image, then retry", version, testAssetsImage)
+}
+
+func isMissingTestAssetsError(err error, testAssetsImage string) bool {
+	if err == nil {
+		return false
+	}
+	if !strings.HasPrefix(testAssetsImage, "kong/kong-test-assets:") {
+		return false
+	}
+
+	message := err.Error()
+	return strings.Contains(message, testAssetsImage) && strings.Contains(message, "failed to resolve reference")
 }
 
 // buildContext creates an in-memory tar archive containing Dockerfile for the Docker build API.
@@ -168,6 +246,111 @@ func buildContext(dockerfile []byte) (io.Reader, error) {
 	}
 	tw.Close()
 	return &buf, nil
+}
+
+func buildPongoAssetsContext(ctx context.Context, kongVersion string) (io.Reader, error) {
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	if err := tw.WriteHeader(&tar.Header{
+		Name: "Dockerfile",
+		Size: int64(len(pongoAssetsDockerfile)),
+		Mode: 0644,
+	}); err != nil {
+		return nil, fmt.Errorf("writing pongo assets Dockerfile: %w", err)
+	}
+	if _, err := tw.Write([]byte(pongoAssetsDockerfile)); err != nil {
+		return nil, fmt.Errorf("writing pongo assets Dockerfile content: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pongoArchiveURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("creating kong-pongo archive request: %w", err)
+	}
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("downloading kong-pongo archive: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("downloading kong-pongo archive: unexpected status %s", resp.Status)
+	}
+
+	gzr, err := gzip.NewReader(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("reading kong-pongo archive: %w", err)
+	}
+	defer gzr.Close()
+
+	tr := tar.NewReader(gzr)
+
+	wantedKongPrefix := ""
+	foundKong := false
+
+	for {
+		hdr, err := tr.Next()
+		if err != nil {
+			if err == io.EOF {
+				break
+			}
+			return nil, fmt.Errorf("reading kong-pongo archive entries: %w", err)
+		}
+
+		name := strings.TrimPrefix(hdr.Name, "./")
+		parts := strings.SplitN(name, "/", 2)
+		if len(parts) != 2 {
+			continue
+		}
+
+		root := parts[0]
+		if wantedKongPrefix == "" {
+			wantedKongPrefix = root + "/" + pathpkg.Join("kong-versions", kongVersion, "kong") + "/"
+		}
+
+		switch {
+		case name == strings.TrimSuffix(wantedKongPrefix, "/") || strings.HasPrefix(name, wantedKongPrefix):
+			foundKong = true
+			targetName := "kong"
+			if suffix := strings.TrimPrefix(name, strings.TrimSuffix(wantedKongPrefix, "/")); suffix != "" {
+				targetName = pathpkg.Join("kong", strings.TrimPrefix(suffix, "/"))
+			}
+			if err := writeTarEntry(tw, hdr, tr, targetName); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if !foundKong {
+		return nil, fmt.Errorf("kong-pongo archive does not contain kong-versions/%s/kong", kongVersion)
+	}
+
+	if err := tw.Close(); err != nil {
+		return nil, fmt.Errorf("finalizing kong-pongo build context: %w", err)
+	}
+
+	return &buf, nil
+}
+
+func writeTarEntry(tw *tar.Writer, hdr *tar.Header, src io.Reader, targetName string) error {
+	clone := *hdr
+	clone.Name = targetName
+	if hdr.FileInfo().IsDir() && !strings.HasSuffix(clone.Name, "/") {
+		clone.Name += "/"
+	}
+
+	if err := tw.WriteHeader(&clone); err != nil {
+		return fmt.Errorf("writing tar header %s: %w", targetName, err)
+	}
+
+	if !hdr.FileInfo().Mode().IsRegular() {
+		return nil
+	}
+
+	if _, err := io.Copy(tw, src); err != nil {
+		return fmt.Errorf("writing tar content %s: %w", targetName, err)
+	}
+	return nil
 }
 
 // streamBuildOutput reads Docker's JSON build stream, prints each step,

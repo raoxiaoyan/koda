@@ -64,9 +64,9 @@ func NewEnvironment(
 
 // ── Lifecycle ──────────────────────────────────────────────────────────────
 
-// Up starts Postgres, pulls the Kong image, and runs migrations.
-// rebuild=true forces a test-image rebuild and ignores Docker cache.
-func (e *Environment) Up(ctx context.Context, projectPath string, rebuild bool) error {
+// Up starts Postgres, ensures the test image exists, and runs migrations.
+// Use 'koda build --force' before 'koda up' when you need a rebuild.
+func (e *Environment) Up(ctx context.Context, projectPath string) error {
 	log.Info("Starting environment", "kong", e.kv.Version, "edition", e.cfg.Gateway.Edition)
 	log.Debugf("Namespace: %s", e.ns.Base)
 	log.Debugf("Host UID:GID: %s", e.uid)
@@ -108,22 +108,10 @@ func (e *Environment) Up(ctx context.Context, projectPath string, rebuild bool) 
 
 	// Resolve or export the Dockerfile for the current version.
 	// Priority: versions/{version}/Dockerfile.test > embedded Dockerfile.test
-	dockerfilePath := e.ensureDockerfile(rebuild)
+	dockerfilePath := e.ensureDockerfile(false)
 
-	if rebuild {
-		// Force a rebuild: remove the existing image and ignore Docker layer cache.
-		if builder.ImageExists(ctx, e.cli, testImg) {
-			log.Step("Removing cached image %s (--rebuild)", testImg)
-			e.cli.ImageRemove(ctx, testImg, image.RemoveOptions{Force: true}) //nolint:errcheck
-		}
-		log.Step("Building test image %s (--rebuild, no cache)", testImg)
-		if err := builder.BuildTestImage(ctx, e.cli, baseImg, testAssetsImg, testImg, dockerfilePath, true); err != nil {
-			return fmt.Errorf("building test image: %w", err)
-		}
-	} else {
-		if err := builder.EnsureTestImage(ctx, e.cli, baseImg, testAssetsImg, testImg, dockerfilePath); err != nil {
-			return fmt.Errorf("building test image: %w", err)
-		}
+	if err := builder.EnsureTestImage(ctx, e.cli, baseImg, testAssetsImg, testImg, dockerfilePath); err != nil {
+		return fmt.Errorf("building test image: %w", err)
 	}
 
 	log.Step("Preparing Kong runtime volume %s", e.runtimeVolumeName())
@@ -159,7 +147,7 @@ func (e *Environment) Up(ctx context.Context, projectPath string, rebuild bool) 
 //  1. versions/{version}/Dockerfile.test - user customization for that version (highest)
 //  2. embedded Dockerfile.test - the default version compiled into the binary
 //
-// When forceExport=true (that is, --rebuild), always export the current template to
+// When forceExport=true (used by 'koda build --force'), always export the current template to
 // versions/{version}/Dockerfile.test, whether or not the file already exists.
 // When developing koda locally, prefer internal/builder/Dockerfile.test;
 // otherwise fall back to the embedded version compiled into the binary.
@@ -172,12 +160,12 @@ func (e *Environment) ensureDockerfile(forceExport bool) string {
 	versionDir := filepath.Join(e.versionsDir, e.kv.Version)
 	templateDockerfile := filepath.Join(filepath.Dir(e.versionsDir), "internal", "builder", "Dockerfile.test")
 
-	// --rebuild: force-export the embedded Dockerfile into the version directory, replacing the old file.
+	// Forced build export: refresh the template in the version directory.
 	if forceExport {
 		if err := os.MkdirAll(versionDir, 0755); err == nil {
 			if err := builder.ExportDockerfile(versionDockerfile, e.baseImage(), builder.TestAssetsImageTag(e.kv.Version), templateDockerfile); err == nil {
 				log.Infof("Exported Dockerfile → %s", versionDockerfile)
-				log.Infof("Customize it for Kong %s if needed, then run 'koda up --rebuild' again", e.kv.Version)
+				log.Infof("Customize it for Kong %s if needed, then run 'koda build --force' again", e.kv.Version)
 			} else {
 				log.Warnf("Could not export Dockerfile: %v", err)
 			}
@@ -195,7 +183,7 @@ func (e *Environment) ensureDockerfile(forceExport bool) string {
 	if err := os.MkdirAll(versionDir, 0755); err == nil {
 		if err := builder.ExportDockerfile(versionDockerfile, e.baseImage(), builder.TestAssetsImageTag(e.kv.Version), templateDockerfile); err == nil {
 			log.Infof("Exported Dockerfile → %s", versionDockerfile)
-			log.Infof("You can customize it and run 'koda up --rebuild' to apply changes")
+			log.Infof("You can customize it and run 'koda build --force' to apply changes")
 			return versionDockerfile
 		}
 	}

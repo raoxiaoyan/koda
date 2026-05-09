@@ -8,7 +8,7 @@ A modern replacement for [kong-pongo](https://github.com/Kong/kong-pongo), writt
 |-------------|-----------|
 | #231 UID/GID mismatch | Mount the plugin directory read-only and run Kong as the in-container kong user |
 | #259 PostgreSQL hostname | Use a fixed NetworkAlias via the Docker SDK instead of relying on dynamic hostnames |
-| #359 Slow builds | Build and cache the test image per Kong version; support `koda build`, `koda up --rebuild`, and custom Dockerfiles |
+| #359 Slow builds | Build and cache the test image per Kong version; support `koda build --force`, `koda build --pongo`, and custom Dockerfiles |
 | #360 Apple Silicon hangs | Configurable `health_timeout` plus context-based timeouts |
 | #236 Root-owned CI leftovers | Clean everything up via the Docker API without writing root-owned files to the host |
 | #558 No custom kong.conf | Declarative `koda.yaml` configuration that survives upgrades |
@@ -82,8 +82,9 @@ export KODA_PROJECT=/path/to/my-kong-plugin
 # Start the test environment (network, Postgres, test image, runtime volume)
 ./koda up --kong-version 3.9.1.0
 
-# Force a full test-image rebuild if needed
-./koda up --rebuild
+# Force a full test-image rebuild if needed, then start the environment
+./koda build --force
+./koda up
 
 # Run tests
 ./koda run
@@ -105,6 +106,7 @@ export KODA_PROJECT=/path/to/my-kong-plugin
 
 # Build or rebuild the test image directly
 ./koda build --no-cache
+./koda build --pongo
 
 # Tear everything down
 ./koda down
@@ -116,8 +118,8 @@ Most commands share these global flags: `-C, --project`, `--kong-version`, `--ed
 
 | Command | Usage | Description |
 |------|------|------|
-| `koda up` | `koda up [--rebuild] [--uid UID]` | Start the network, Postgres, test image, and runtime volume |
-| `koda build` | `koda build [--dockerfile PATH] [--no-cache]` | Build or rebuild the test image for the current Kong version |
+| `koda up` | `koda up [--uid UID]` | Start the network, Postgres, test image, and runtime volume |
+| `koda build` | `koda build [--force\|-f] [--dockerfile PATH] [--no-cache]` | Build or rebuild the test image for the current Kong version |
 | `koda run` | `koda run [-- busted-args...]` | Run plugin tests inside the Kong container; auto-starts the environment by default |
 | `koda test run` | `koda test run [--matrix] [--mode parallel\|serial] [-- busted-args...]` | Run tests for one version or across a multi-version matrix |
 | `koda tail` | `koda tail [file-or-dir-or-glob] [-f] [-n N]` | Show `/kong/servroot/logs/error.log` by default; directories tail all files inside them, and globs must be quoted or escaped |
@@ -133,6 +135,12 @@ Most commands share these global flags: `-C, --project`, `--kong-version`, `--ed
 ```bash
 # Rebuild the test image with a custom Dockerfile
 ./koda build --dockerfile ./Dockerfile.test --no-cache
+
+# Refresh the exported Dockerfile and force a full rebuild when using the default template
+./koda build --force
+
+# Build a local kong/kong-test-assets:<version> from kong-pongo first, then build the test image
+./koda build --pongo
 
 # Pass busted arguments through
 ./koda run -- --filter='/myplugin/'

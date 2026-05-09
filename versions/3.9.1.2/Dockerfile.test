@@ -3,12 +3,13 @@
 # ==========================================
 # 1. Declare the prebuilt test-assets image
 # ==========================================
-ARG KONG_BASE_IMAGE=kong/kong-gateway:3.7.1.0
+ARG KONG_BASE_IMAGE=kong/kong-gateway:3.9.1.2
+ARG KONG_TEST_ASSETS_IMAGE=kong/kong-test-assets:3.9.1.2
 
 # ==========================================
 # 2. Runtime base: the official Gateway image
 # ==========================================
-FROM kong/kong-test-assets:3.9.1.0 AS assets_image
+FROM ${KONG_TEST_ASSETS_IMAGE} AS assets_image
 FROM ${KONG_BASE_IMAGE}
 
 USER root

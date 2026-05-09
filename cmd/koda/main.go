@@ -219,7 +219,6 @@ func sigctx() (context.Context, context.CancelFunc) {
 
 func newUpCmd() *cobra.Command {
 	var uid int
-	var rebuild bool
 
 	cmd := &cobra.Command{
 		Use:   "up",
@@ -227,8 +226,8 @@ func newUpCmd() *cobra.Command {
 		Long: `Start the Kong test environment.
 
 On first run, builds the test image (Kong + busted) and caches it locally.
-Use --rebuild to force a rebuild — this also exports the Dockerfile to
-versions/{version}/Dockerfile.test so you can customize it per Kong version.`,
+To force a rebuild and refresh the exported version-specific Dockerfile,
+run 'koda build --force' first, then run 'koda up'.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			e, err := setup()
 			if err != nil {
@@ -247,7 +246,7 @@ versions/{version}/Dockerfile.test so you can customize it per Kong version.`,
 			}
 			ctx, cancel := sigctx()
 			defer cancel()
-			if err := env.Up(ctx, e.projectPath, rebuild); err != nil {
+			if err := env.Up(ctx, e.projectPath); err != nil {
 				log.ClassifyError(err)
 				return err
 			}
@@ -255,8 +254,6 @@ versions/{version}/Dockerfile.test so you can customize it per Kong version.`,
 		},
 	}
 	cmd.Flags().IntVar(&uid, "uid", 0, "Override host UID for volume ownership (auto-detected by default)")
-	cmd.Flags().BoolVar(&rebuild, "rebuild", false,
-		"Force rebuild test image; exports Dockerfile to versions/{version}/Dockerfile.test for customization")
 	return cmd
 }
 
@@ -284,7 +281,7 @@ func newRunCmd() *cobra.Command {
 			defer cancel()
 
 			if autoUp {
-				if err := env.Up(ctx, e.projectPath, false); err != nil {
+				if err := env.Up(ctx, e.projectPath); err != nil {
 					log.ClassifyError(err)
 					return err
 				}
@@ -461,7 +458,7 @@ func newMatrixCmd() *cobra.Command {
 				}
 				ctx, cancel := sigctx()
 				defer cancel()
-				if err := env.Up(ctx, e.projectPath, false); err != nil {
+				if err := env.Up(ctx, e.projectPath); err != nil {
 					log.ClassifyError(err)
 					return err
 				}
@@ -524,7 +521,7 @@ func newMatrixCmd() *cobra.Command {
 						results[i] = res
 						return
 					}
-					if err := env.Up(ctx, e.projectPath, false); err != nil {
+					if err := env.Up(ctx, e.projectPath); err != nil {
 						res.Err = err
 						results[i] = res
 						return
@@ -661,6 +658,8 @@ func newDoctorCmd() *cobra.Command {
 func newBuildCmd() *cobra.Command {
 	var noCache bool
 	var dockerfilePath string
+	var usePongo bool
+	var force bool
 
 	cmd := &cobra.Command{
 		Use:   "build",
@@ -668,12 +667,16 @@ func newBuildCmd() *cobra.Command {
 		Long: `Build the koda test image for the configured Kong version.
 
 The test image is built once and cached by Docker. Use this command to:
-  - Force a rebuild after changing the Dockerfile
+	- Force a rebuild after changing the Dockerfile
+	- Refresh versions/{version}/Dockerfile.test from the current template with --force when using the embedded Dockerfile
   - Use a custom Dockerfile with extra dependencies
   - Rebuild after a Kong version update
 
 Examples:
   koda build                                  # build with embedded Dockerfile
+	koda build --force                          # export Dockerfile and rebuild without cache
+	koda build -f                               # short form of --force
+  koda build --pongo                          # build kong-test-assets from kong-pongo, then build test image
   koda build --no-cache                       # force full rebuild
   koda build --dockerfile ./my-Dockerfile     # use custom Dockerfile
   koda build --kong-version 3.7.1             # build for a specific version`,
@@ -690,10 +693,11 @@ Examples:
 			if err != nil {
 				return err
 			}
+			effectiveNoCache := noCache || force
 
 			resolvedDockerfilePath := dockerfilePath
 			if resolvedDockerfilePath == "" {
-				resolvedDockerfilePath = runtimeEnv.ResolveDockerfile(false)
+				resolvedDockerfilePath = runtimeEnv.ResolveDockerfile(force)
 			}
 
 			baseImg := kv.ImageRef(e.cfg.Gateway.Edition)
@@ -703,7 +707,8 @@ Examples:
 			log.Info("Building test image",
 				"base", baseImg,
 				"test", testImg,
-				"no-cache", noCache,
+				"no-cache", effectiveNoCache,
+				"force", force,
 			)
 
 			// Pull base image first
@@ -715,15 +720,29 @@ Examples:
 				return fmt.Errorf("pulling base image: %w", err)
 			}
 
-			// If image exists and no --no-cache, remove it first to force rebuild
-			if noCache && builder.ImageExists(ctx, e.cli, testImg) {
-				log.Step("Removing cached image %s (--no-cache)", testImg)
+			if usePongo {
+				if effectiveNoCache && builder.ImageExists(ctx, e.cli, testAssetsImg) {
+					log.Step("Removing cached image %s (forced rebuild)", testAssetsImg)
+					if _, err := e.cli.ImageRemove(ctx, testAssetsImg, image.RemoveOptions{Force: true}); err != nil {
+						log.Warnf("Could not remove %s: %v", testAssetsImg, err)
+					}
+				}
+
+				log.Step("Building pongo assets image %s", testAssetsImg)
+				if err := builder.BuildPongoAssetsImage(ctx, e.cli, baseImg, kv.Version, testAssetsImg, effectiveNoCache); err != nil {
+					log.ClassifyError(err)
+					return err
+				}
+			}
+
+			if effectiveNoCache && builder.ImageExists(ctx, e.cli, testImg) {
+				log.Step("Removing cached image %s (forced rebuild)", testImg)
 				if _, err := e.cli.ImageRemove(ctx, testImg, image.RemoveOptions{Force: true}); err != nil {
 					log.Warnf("Could not remove %s: %v", testImg, err)
 				}
 			}
 
-			if err := builder.BuildTestImage(ctx, e.cli, baseImg, testAssetsImg, testImg, resolvedDockerfilePath, noCache); err != nil {
+			if err := builder.BuildTestImage(ctx, e.cli, baseImg, testAssetsImg, testImg, resolvedDockerfilePath, effectiveNoCache); err != nil {
 				log.ClassifyError(err)
 				return err
 			}
@@ -735,6 +754,8 @@ Examples:
 	}
 
 	cmd.Flags().BoolVar(&noCache, "no-cache", false, "Force rebuild without using Docker layer cache")
+	cmd.Flags().BoolVarP(&force, "force", "f", false, "Force a rebuild without Docker cache; when using the embedded Dockerfile, also refresh versions/{version}/Dockerfile.test")
+	cmd.Flags().BoolVar(&usePongo, "pongo", false, "Build kong/kong-test-assets:<version> from the upstream kong-pongo repository before building the test image")
 	cmd.Flags().StringVar(&dockerfilePath, "dockerfile", "", "Path to a custom Dockerfile (default: embedded Dockerfile.test)")
 	return cmd
 }

@@ -14,7 +14,7 @@ project: "my-kong-plugin"
 # koda_versions_dir: "/path/to/koda/versions"
 
 gateway:
-  version: "3.9.1.0"
+  version: "3.14.0.1"
   edition: "enterprise"
 
   # Kong EE license: choose one of the three options below.
