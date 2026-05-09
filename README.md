@@ -53,10 +53,6 @@ cd koda
 sh build.sh
 ```
 
-Project metadata used by local builds and release automation lives in `.koda.env`.
-If you change the repository owner, repository name, tap repository, or default local version there, `build.sh`, the release workflow, and `koda version` will pick it up.
-The built-in `versions/` registry and per-version assets are embedded into the binary; set `KODA_VERSIONS_DIR` only if you want to override them with an external directory.
-
 ## Quick Start
 
 ```bash
@@ -104,7 +100,6 @@ export KODA_PROJECT=/path/to/my-kong-plugin
 
 Most commands share these global flags: `-C, --project`, `--kong-version`, `--kong-image`, `--edition`, `-v, --verbose`, and `--no-color`.
 `--kong-version` accepts release specs like `3.9.1.2`, wildcards like `3.9.x`, plus development aliases `dev` and `dev-ee`.
-When `--edition` is omitted, koda now follows Pongo-style version semantics: 3-part versions and wildcards infer OSS, 4-part versions and `dev-ee` infer Enterprise, and an unspecified version defaults to the latest OSS release in the registry.
 `--kong-image` and `KONG_IMAGE` mirror Pongo's custom-image workflow: koda uses the provided image as the base image, and when the selected version is not `dev` or `dev-ee` it probes the image itself to discover the effective Kong release before choosing release-backed helpers and test assets.
 For `dev` and `dev-ee`, koda reads the base image's `org.opencontainers.image.revision` label, derives a commit-specific local test image tag, and builds matching Kong dev assets automatically. `dev-ee` needs a local `kong-ee` checkout discoverable as a sibling repo or via `KODA_KONG_EE_SOURCE_DIR`.
 
@@ -321,14 +316,6 @@ Each custom service gets a deterministic container name in the Koda network and 
 The OPA example above is the direct Koda equivalent of a Pongo setup that enables `--opa`
 from `.pongo/pongorc` and defines the container in `.pongo/opa.yml`.
 
-## Version Wildcards
-
-| Pattern | Resolution |
-|------|---------|
-| `3.7.1` | Exact version |
-| `3.7.x` | Latest 3.7.* patch |
-| `3.x` | Latest 3.* minor+patch |
-| `latest` | Latest version in the registry |
 
 ## Environment Variables
 
@@ -339,31 +326,6 @@ from `.pongo/pongorc` and defines the container in `.pongo/opa.yml`.
 | `KONG_IMAGE` | Custom Kong base image, equivalent to `--kong-image` and Pongo's `KONG_IMAGE=... pongo run` |
 | `KONG_LICENSE_DATA` | Enterprise license |
 | `DOCKER_HOST` | Docker socket (auto-detected) |
-
-## Architecture
-
-```
-cmd/koda/main.go              CLI (cobra) - build/up/run/test/down/exec/tail/doctor/init/version/completion
-internal/
-  config/
-    types.go                  ProjectConfig structure (`koda.yaml` schema)
-    loader.go                 Viper loader + ApplyFlags
-  log/
-    logger.go                 charmbracelet/log wrapper + pull progress + error classification
-  runtime/
-    docker.go                 Docker socket auto-detection
-    uid.go                    Host UID/GID resolution
-    network.go                Fixed-alias isolated network
-    health.go                 Configurable timeout-based health checks
-    environment.go            Core Up/Run/Down/Shell/TailFile lifecycle
-  sidecar/
-    manager.go                Multi-language sidecar lifecycle (Phase 3 scaffold)
-  versions/
-    types.go                  KongVersion structure
-    loader.go                 Registry loader + semver wildcard resolution
-versions/
-  3.7.1.yaml / 3.4.3.yaml / 2.8.1.yaml
-```
 
 ## Roadmap
 
