@@ -61,7 +61,7 @@ jobs:
         run: ./bin/koda doctor -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0
 
       - name: Smoke build
-        run: ./bin/koda build -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0
+        run: ./bin/koda build --pongo -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0
 
       - name: Smoke up
         run: ./bin/koda up -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0
