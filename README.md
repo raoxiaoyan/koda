@@ -1,19 +1,6 @@
 # Koda - Kong Plugin Development Workbench
 
 A modern replacement for [kong-pongo](https://github.com/Kong/kong-pongo), written in Go.
-
-## What's Fixed vs Pongo
-
-| pongo Issue | Koda Fix |
-|-------------|-----------|
-| #231 UID/GID mismatch | Mount the plugin directory read-only and run Kong as the in-container kong user |
-| #259 PostgreSQL hostname | Use a fixed NetworkAlias via the Docker SDK instead of relying on dynamic hostnames |
-| #359 Slow builds | Build and cache the test image per Kong version; support `koda build --force`, `koda build --pongo`, and custom Dockerfiles |
-| #360 Apple Silicon hangs | Configurable `health_timeout` plus context-based timeouts |
-| #236 Root-owned CI leftovers | Clean everything up via the Docker API without writing root-owned files to the host |
-| #558 No custom kong.conf | Declarative `koda.yaml` configuration that survives upgrades |
-| pongo only supports Lua | Automatic sidecar injection (Phase 3) for `type: go/py/js` plugins |
-
 ## Installation
 
 ### Homebrew
