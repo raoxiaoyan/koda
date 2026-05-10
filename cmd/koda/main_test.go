@@ -1,6 +1,10 @@
 package main
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestInferEditionFromVersionSpec(t *testing.T) {
 	tests := []struct {
@@ -23,5 +27,55 @@ func TestInferEditionFromVersionSpec(t *testing.T) {
 				t.Fatalf("expected %q for %q, got %q", test.edition, test.spec, got)
 			}
 		})
+	}
+}
+
+func TestLoadConfigWithFallbackUsesCurrentDirectoryConfig(t *testing.T) {
+	projectDir := t.TempDir()
+	cwdDir := t.TempDir()
+	configPath := filepath.Join(cwdDir, "koda.yaml")
+	content := []byte("version: \"2.0\"\nproject: \"from-cwd\"\n")
+	if err := os.WriteFile(configPath, content, 0644); err != nil {
+		t.Fatalf("write koda.yaml: %v", err)
+	}
+
+	cfg, meta, err := loadConfigWithFallback(projectDir, cwdDir, true)
+	if err != nil {
+		t.Fatalf("loadConfigWithFallback: %v", err)
+	}
+	if !meta.ConfigFileFound {
+		t.Fatal("expected fallback config to be found")
+	}
+	if meta.ConfigFilePath != configPath {
+		t.Fatalf("expected config path %q, got %q", configPath, meta.ConfigFilePath)
+	}
+	if cfg.Project != "from-cwd" {
+		t.Fatalf("expected cwd config to be loaded, got project %q", cfg.Project)
+	}
+}
+
+func TestLoadConfigWithFallbackPrefersProjectConfig(t *testing.T) {
+	projectDir := t.TempDir()
+	cwdDir := t.TempDir()
+	projectConfigPath := filepath.Join(projectDir, "koda.yaml")
+	if err := os.WriteFile(projectConfigPath, []byte("version: \"2.0\"\nproject: \"from-project\"\n"), 0644); err != nil {
+		t.Fatalf("write project koda.yaml: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cwdDir, "koda.yaml"), []byte("version: \"2.0\"\nproject: \"from-cwd\"\n"), 0644); err != nil {
+		t.Fatalf("write cwd koda.yaml: %v", err)
+	}
+
+	cfg, meta, err := loadConfigWithFallback(projectDir, cwdDir, true)
+	if err != nil {
+		t.Fatalf("loadConfigWithFallback: %v", err)
+	}
+	if !meta.ConfigFileFound {
+		t.Fatal("expected project config to be found")
+	}
+	if meta.ConfigFilePath != projectConfigPath {
+		t.Fatalf("expected project config path %q, got %q", projectConfigPath, meta.ConfigFilePath)
+	}
+	if cfg.Project != "from-project" {
+		t.Fatalf("expected project config to win, got project %q", cfg.Project)
 	}
 }

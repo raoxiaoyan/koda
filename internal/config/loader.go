@@ -10,6 +10,7 @@ import (
 
 type LoadMetadata struct {
 	ConfigFileFound       bool
+	ConfigFilePath        string
 	GatewayVersionSet     bool
 	GatewayEditionSet     bool
 	GatewayImageSet       bool
@@ -55,6 +56,7 @@ func Load(projectRoot string) (*ProjectConfig, LoadMetadata, error) {
 	}
 
 	meta.ConfigFileFound = true
+	meta.ConfigFilePath = v.ConfigFileUsed()
 	meta.GatewayVersionSet = v.IsSet("gateway.version")
 	meta.GatewayEditionSet = v.IsSet("gateway.edition")
 	meta.GatewayImageSet = v.IsSet("gateway.image")

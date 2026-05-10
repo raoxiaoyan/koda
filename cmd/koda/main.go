@@ -80,12 +80,15 @@ concurrent matrix testing, and a first-class developer experience.`,
 type env struct {
 	cli         *dockerclient.Client
 	cfg         *config.ProjectConfig
+	configMeta  config.LoadMetadata
 	registry    *versions.Registry
 	projectPath string
 	versionsDir string
 }
 
 func setup() (*env, error) {
+	cwd, cwdErr := os.Getwd()
+
 	// Resolve project path: CLI -C > env KODA_PROJECT > CWD
 	// (koda.yaml koda_project applied after config load)
 	var err error
@@ -94,10 +97,10 @@ func setup() (*env, error) {
 		projectPath = os.Getenv("KODA_PROJECT")
 	}
 	if projectPath == "" {
-		projectPath, err = os.Getwd()
-		if err != nil {
-			return nil, err
+		if cwdErr != nil {
+			return nil, cwdErr
 		}
+		projectPath = cwd
 	}
 	projectPath, err = filepath.Abs(projectPath)
 	if err != nil {
@@ -108,7 +111,8 @@ func setup() (*env, error) {
 	}
 
 	// Load config
-	cfg, loadMeta, err := config.Load(projectPath)
+	allowCurrentDirConfigFallback := flagProject == "" && os.Getenv("KODA_PROJECT") != "" && cwdErr == nil
+	cfg, loadMeta, err := loadConfigWithFallback(projectPath, cwd, allowCurrentDirConfigFallback)
 	if err != nil {
 		return nil, fmt.Errorf("loading config: %w", err)
 	}
@@ -173,7 +177,29 @@ func setup() (*env, error) {
 		return nil, err
 	}
 
-	return &env{cli: cli, cfg: cfg, registry: registry, projectPath: projectPath, versionsDir: runtimeVersionsDir}, nil
+	return &env{cli: cli, cfg: cfg, configMeta: loadMeta, registry: registry, projectPath: projectPath, versionsDir: runtimeVersionsDir}, nil
+}
+
+func loadConfigWithFallback(projectPath, cwd string, allowCurrentDirFallback bool) (*config.ProjectConfig, config.LoadMetadata, error) {
+	cfg, meta, err := config.Load(projectPath)
+	if err != nil {
+		return nil, meta, err
+	}
+
+	if !allowCurrentDirFallback || meta.ConfigFileFound || cwd == "" || cwd == projectPath {
+		return cfg, meta, nil
+	}
+
+	fallbackCfg, fallbackMeta, err := config.Load(cwd)
+	if err != nil {
+		return nil, fallbackMeta, err
+	}
+	if fallbackMeta.ConfigFileFound {
+		log.Debugf("No koda.yaml found under project path %s; using config from current directory %s", projectPath, cwd)
+		return fallbackCfg, fallbackMeta, nil
+	}
+
+	return cfg, meta, nil
 }
 
 func normalizeGatewayConfig(cfg *config.ProjectConfig, meta config.LoadMetadata, registry *versions.Registry, cli *dockerclient.Client) error {
@@ -762,11 +788,10 @@ func newDoctorCmd() *cobra.Command {
 
 			// 5. Config file
 			if setupErr == nil {
-				configPath := config.ConfigPath(e.projectPath)
-				if config.ConfigExists(e.projectPath) {
-					log.Success("Config file found", "path", configPath)
+				if e.configMeta.ConfigFileFound {
+					log.Success("Config file found", "path", e.configMeta.ConfigFilePath)
 				} else {
-					log.Warn("No koda.yaml found — using defaults", "path", configPath)
+					log.Warn("No koda.yaml found — using defaults", "path", config.ConfigPath(e.projectPath))
 					log.Infof("Run 'koda init' to create one")
 				}
 				log.Info("Active config", "version", e.cfg.Gateway.Version, "edition", e.cfg.Gateway.Edition, "image", e.cfg.Gateway.Image)
