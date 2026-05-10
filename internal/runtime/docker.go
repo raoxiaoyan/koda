@@ -6,10 +6,18 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 
 	dockerclient "github.com/docker/docker/client"
 	"github.com/kong/koda/internal/log"
 )
+
+type dockerHostCandidate struct {
+	host     string
+	path     string
+	label    string
+	skipStat bool
+}
 
 // NewDockerClient auto-detects the Docker socket and returns a connected client.
 // Detection order:
@@ -29,47 +37,30 @@ func NewDockerClient() (*dockerclient.Client, error) {
 	}
 
 	home, _ := os.UserHomeDir()
-	candidates := []struct{ path, label string }{
-		{"/var/run/docker.sock", "Docker Desktop / Engine"},
-		{filepath.Join(home, ".colima", "default", "docker.sock"), "Colima (default)"},
-		{filepath.Join(home, ".rd", "docker.sock"), "Rancher Desktop"},
-		{filepath.Join(home, ".orbstack", "run", "docker.sock"), "OrbStack"},
-	}
-
-	// Scan for named Colima profiles
-	colimaDir := filepath.Join(home, ".colima")
-	if entries, err := os.ReadDir(colimaDir); err == nil {
-		for _, e := range entries {
-			if e.IsDir() && e.Name() != "default" {
-				candidates = append(candidates, struct{ path, label string }{
-					filepath.Join(colimaDir, e.Name(), "docker.sock"),
-					"Colima (" + e.Name() + ")",
-				})
-			}
-		}
-	}
+	candidates := dockerHostCandidates(goruntime.GOOS, home)
 
 	var tried []string
 	for _, c := range candidates {
-		if _, err := os.Stat(c.path); err != nil {
-			continue
+		if !c.skipStat {
+			if _, err := os.Stat(c.path); err != nil {
+				continue
+			}
 		}
-		host := "unix://" + c.path
 		cli, err := dockerclient.NewClientWithOpts(
-			dockerclient.WithHost(host),
+			dockerclient.WithHost(c.host),
 			dockerclient.WithAPIVersionNegotiation(),
 		)
 		if err != nil {
-			tried = append(tried, fmt.Sprintf("%s (%s): %v", c.path, c.label, err))
+			tried = append(tried, fmt.Sprintf("%s (%s): %v", c.host, c.label, err))
 			continue
 		}
 		if _, err := cli.Ping(context.Background()); err != nil {
 			cli.Close()
-			tried = append(tried, fmt.Sprintf("%s (%s): daemon not responding", c.path, c.label))
+			tried = append(tried, fmt.Sprintf("%s (%s): daemon not responding", c.host, c.label))
 			continue
 		}
-		os.Setenv("DOCKER_HOST", host)
-		log.Debugf("Docker socket: %s [%s]", c.path, c.label)
+		os.Setenv("DOCKER_HOST", c.host)
+		log.Debugf("Docker host: %s [%s]", c.host, c.label)
 		return cli, nil
 	}
 
@@ -78,10 +69,48 @@ func NewDockerClient() (*dockerclient.Client, error) {
 		msg += "  • " + t + "\n"
 	}
 	msg += "\nFixes:\n" +
+		"  Windows:          open Docker Desktop and ensure the default engine is running\n" +
 		"  Colima:           colima start\n" +
 		"  Docker Desktop:   open Docker Desktop\n" +
 		"  Rancher Desktop:  open Rancher Desktop\n" +
 		"  OrbStack:         open OrbStack\n" +
 		"  Linux:            sudo systemctl start docker\n"
 	return nil, fmt.Errorf("%s", msg)
+}
+
+func dockerHostCandidates(goos, home string) []dockerHostCandidate {
+	candidates := make([]dockerHostCandidate, 0, 8)
+
+	if goos == "windows" {
+		candidates = append(candidates, dockerHostCandidate{
+			host:     "npipe:////./pipe/docker_engine",
+			path:     `//./pipe/docker_engine`,
+			label:    "Docker Desktop",
+			skipStat: true,
+		})
+	}
+
+	candidates = append(candidates,
+		dockerHostCandidate{host: "unix:///var/run/docker.sock", path: "/var/run/docker.sock", label: "Docker Desktop / Engine"},
+		dockerHostCandidate{host: "unix://" + filepath.Join(home, ".colima", "default", "docker.sock"), path: filepath.Join(home, ".colima", "default", "docker.sock"), label: "Colima (default)"},
+		dockerHostCandidate{host: "unix://" + filepath.Join(home, ".rd", "docker.sock"), path: filepath.Join(home, ".rd", "docker.sock"), label: "Rancher Desktop"},
+		dockerHostCandidate{host: "unix://" + filepath.Join(home, ".orbstack", "run", "docker.sock"), path: filepath.Join(home, ".orbstack", "run", "docker.sock"), label: "OrbStack"},
+	)
+
+	colimaDir := filepath.Join(home, ".colima")
+	if entries, err := os.ReadDir(colimaDir); err == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() || entry.Name() == "default" {
+				continue
+			}
+			path := filepath.Join(colimaDir, entry.Name(), "docker.sock")
+			candidates = append(candidates, dockerHostCandidate{
+				host:  "unix://" + path,
+				path:  path,
+				label: "Colima (" + entry.Name() + ")",
+			})
+		}
+	}
+
+	return candidates
 }
