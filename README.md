@@ -1,42 +1,66 @@
-# Koda - Kong Plugin Development Workbench
+# Koda
 
-A modern replacement for [kong-pongo](https://github.com/Kong/kong-pongo), written in Go.
+Koda is a Go-based workbench for Kong plugin development. It follows the same core workflow that Pongo popularized: build a Kong test image, start supporting services, run Busted specs, and tear the environment down, while adding native binaries, version-aware OSS and Enterprise resolution, matrix testing, and better support for local images.
+
+## Table of contents
+
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [Update](#update)
+- [Configuration](#configuration)
+- [Do a test run](#do-a-test-run)
+- [Command reference](#command-reference)
+- [Migrating from Pongo](#migrating-from-pongo)
+- [Version and edition selection](#version-and-edition-selection)
+- [Custom Kong images](#custom-kong-images)
+- [Test dependencies and custom services](#test-dependencies-and-custom-services)
+- [Debugging](#debugging)
+- [Using Koda in kong-ee](#using-koda-in-kong-ee)
+- [Windows](#windows)
+- [koda.yaml reference](#kodayaml-reference)
+- [Environment variables](#environment-variables)
+- [Roadmap](#roadmap)
+
+## Requirements
+
+- Docker reachable from the host
+- Kong plugin project directory
+- Git only when building Koda from source, using `koda build --pongo`, or working with `dev` and `dev-ee` source flows
+- Go only when building Koda from source
+
+Docker detection:
+
+- macOS and Linux: Docker Desktop, Colima, OrbStack, Rancher Desktop, standard Unix socket
+- Windows: Docker Desktop named pipe
+
 ## Installation
 
 ### Homebrew
-
-Once a release is published, macOS and Linux users can install koda from the tap:
 
 ```bash
 brew install raoxiaoyan/koda/koda
 ```
 
-If you prefer to add the tap first:
+or
 
 ```bash
 brew tap raoxiaoyan/koda
 brew install koda
 ```
 
-### Prebuilt Binary
-
-Users do not need Go installed if they download a prebuilt release.
-
-For macOS and Linux, install the latest release directly:
+### Install script
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/raoxiaoyan/koda/main/install.sh | sh
 ```
 
-This installs `koda` into `~/.local/bin` by default and verifies the downloaded archive against the release `checksums.txt` file.
-
-You can target a specific release with `KODA_VERSION`:
+Specific version:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/raoxiaoyan/koda/main/install.sh | KODA_VERSION=v0.2.0 sh
 ```
 
-You can also download release archives manually from GitHub Releases:
+Release archives:
 
 - `koda_darwin_amd64.tar.gz`
 - `koda_darwin_arm64.tar.gz`
@@ -45,7 +69,7 @@ You can also download release archives manually from GitHub Releases:
 - `koda_windows_amd64.zip`
 - `koda_windows_arm64.zip`
 
-### Build from Source
+### Build from source
 
 ```bash
 git clone git@github.com:raoxiaoyan/koda.git
@@ -53,114 +77,286 @@ cd koda
 sh build.sh
 ```
 
-## Quick Start
+## Update
+
+- Homebrew: `brew upgrade koda`
+- Install script: rerun the install command
+- Source checkout:
 
 ```bash
-# Point to your plugin project
-export KODA_PROJECT=/path/to/my-kong-plugin
-
-# Check your environment
-./koda doctor
-
-# Start the test environment (network, Postgres, test image, runtime volume)
-./koda up --kong-version 3.9.0
-
-# Force a full test-image rebuild if needed, then start the environment
-./koda build --force
-./koda up
-
-# Run tests
-./koda run
-./koda run -- --filter='/myplugin/'
-
-# Inspect Kong log files
-./koda tail
-./koda tail -f
-./koda tail /kong/servroot/logs
-./koda tail /kong/servroot/logs/access.log
-./koda tail '/kong/servroot/logs/*'
-./koda tail --file /kong/servroot/logs/error.log -n 200
-
-# Open a debug shell (`exec` is an alias for `shell`)
-./koda shell
-
-# Run matrix tests
-./koda test run --matrix
-
-# Build or rebuild the test image directly
-./koda build --no-cache
-./koda build --pongo
-./koda build --kong-version dev
-
-# Tear everything down
-./koda down
+git pull
+sh build.sh
 ```
 
-## Commands
+## Configuration
 
-Most commands share these global flags: `-C, --project`, `--kong-version`, `--kong-image`, `--edition`, `-v, --verbose`, and `--no-color`.
-`--kong-version` accepts release specs like `3.9.1.2`, wildcards like `3.9.x`, plus development aliases `dev` and `dev-ee`.
-`--kong-image` and `KONG_IMAGE` mirror Pongo's custom-image workflow: koda uses the provided image as the base image, and when the selected version is not `dev` or `dev-ee` it probes the image itself to discover the effective Kong release before choosing release-backed helpers and test assets.
-For `dev` and `dev-ee`, koda reads the base image's `org.opencontainers.image.revision` label, derives a commit-specific local test image tag, and builds matching Kong dev assets automatically. `dev-ee` needs a local `kong-ee` checkout discoverable as a sibling repo or via `KODA_KONG_EE_SOURCE_DIR`.
+Project root precedence:
 
-| Command | Usage | Description |
-|------|------|------|
-| `koda up` | `koda up [--uid UID]` | Start the network, Postgres, test image, and runtime volume |
-| `koda build` | `koda build [--force\|-f] [--dockerfile PATH] [--no-cache]` | Build or rebuild the test image for the current Kong version |
-| `koda run` | `koda run [-- busted-args...]` | Run plugin tests inside the Kong container; auto-starts the environment by default |
-| `koda test run` | `koda test run [--matrix] [--mode parallel\|serial] [-- busted-args...]` | Run tests for one version or across a multi-version matrix |
-| `koda tail` | `koda tail [file-or-dir-or-glob] [-f] [-n N]` | Show `/kong/servroot/logs/error.log` by default; directories tail all files inside them, and globs must be quoted or escaped |
-| `koda shell` / `koda exec` | `koda shell` | Open an interactive bash shell; `exec` is an alias |
-| `koda down` | `koda down` | Stop and remove containers, networks, and the runtime volume |
-| `koda doctor` | `koda doctor` | Run environment checks |
-| `koda init` | `koda init` | Generate `koda.yaml` and test scaffolding |
-| `koda version` | `koda version` | Print the version |
-| `koda completion` | `koda completion <bash\|zsh\|fish\|powershell>` | Generate shell completion scripts |
+1. `-C, --project`
+2. `KODA_PROJECT`
+3. current working directory
 
-### Common Examples
+Config file lookup:
+
+1. `<project>/koda.yaml`
+2. if `KODA_PROJECT` is set and that directory has no `koda.yaml`, fallback to `<cwd>/koda.yaml`
+
+Override precedence:
+
+1. CLI flags
+2. environment variables used as integration inputs
+3. `koda.yaml`
+
+Common inputs:
+
+| Input | Meaning |
+|------|------|
+| `--kong-version`, `gateway.version` | Kong release spec or alias |
+| `--edition`, `gateway.edition` | `oss` or `enterprise` |
+| `--kong-image`, `KONG_IMAGE` | custom Kong base image |
+| `KONG_LICENSE_DATA`, `gateway.license_path`, `gateway.license_data` | Enterprise license |
+
+## Do a test run
+
+Inside a plugin repository:
 
 ```bash
-# Rebuild the test image with a custom Dockerfile
-./koda build --dockerfile ./Dockerfile.test --no-cache
-
-# Refresh the exported Dockerfile and force a full rebuild when using the default template
-./koda build --force
-
-# Build a local kong/kong-test-assets:<version> from kong-pongo first, then build the test image
-./koda build --pongo
-
-# Build against the latest Kong OSS development image and commit-matched dev assets
-./koda build --kong-version dev
-
-# Build against the latest Kong EE development image and commit-matched dev assets
-KODA_KONG_EE_SOURCE_DIR=../kong-ee ./koda build --kong-version dev-ee --edition enterprise
-
-# Pass busted arguments through
-./koda run -- --filter='/myplugin/'
-./koda test run -- --output=gtest spec/opa
-
-# Run matrix tests serially
-./koda test run --matrix --mode serial
-
-# Follow the whole logs directory
-./koda tail -f /kong/servroot/logs
-
-# Follow access.log
-./koda tail -f /kong/servroot/logs/access.log
-
-# When using a glob, quote it or escape the `*`
-./koda tail -f '/kong/servroot/logs/*'
-
-# Generate a zsh completion script
-./koda completion zsh
+koda init
+koda doctor
+koda up --kong-version 3.9.0
+koda run
+koda down
 ```
 
-Paths passed after `--` can use project-local paths such as `spec/opa` or `spec/01-smoke_spec.lua`.
-Koda rewrites those into the mounted container path automatically, so users do not need to know about `/custom-plugin/...`.
+Explicit example:
 
-## Using Koda In kong-ee
+```bash
+git clone https://github.com/Kong/kong-plugin.git
+cd kong-plugin
 
-Koda works well when your plugin lives under a local `kong-ee` checkout, for example:
+koda init
+koda doctor
+koda up --kong-version 3.9.0
+koda run
+koda run -- --output=gtest spec/01-smoke_spec.lua
+koda down
+```
+
+Project selection:
+
+- use `-C /path/to/plugin`
+- or `KODA_PROJECT=/path/to/plugin`
+
+Path handling after `--`:
+
+- `spec/opa`
+- `spec/01-smoke_spec.lua`
+
+Koda rewrites those project-local paths to the mounted container path automatically.
+
+## Command reference
+
+```text
+Usage: koda <command> [options...] [-- busted-args...]
+
+Global flags:
+  -C, --project        plugin project directory
+  --kong-version       Kong version or alias
+  --kong-image         custom Kong base image
+  --edition            oss or enterprise
+  -v, --verbose        debug logging
+  --no-color           disable ANSI colour output
+```
+
+Project actions:
+
+| Command | Description |
+|------|------|
+| `koda init` | Generate `koda.yaml` and `spec/` scaffolding |
+| `koda run [-- busted-args...]` | Run tests inside the Kong container |
+| `koda test run [--matrix] [--mode parallel|serial] [-- busted-args...]` | Run tests once or across a matrix |
+| `koda exec` / `koda shell` | Open a shell inside the Kong container |
+| `koda tail [file-or-dir-or-glob]` | Read logs or another file from the environment |
+
+Environment actions:
+
+| Command | Description |
+|------|------|
+| `koda doctor` | Check Docker, config loading, and version resolution |
+| `koda build [--force|-f] [--dockerfile PATH] [--no-cache] [--pongo]` | Build or rebuild the test image |
+| `koda up` | Start the environment |
+| `koda down` | Stop and remove containers, network, and runtime volume |
+
+Maintenance:
+
+| Command | Description |
+|------|------|
+| `koda version` | Print Koda version |
+| `koda completion <bash|zsh|fish|powershell>` | Generate shell completion |
+
+Common recipes:
+
+```bash
+# rebuild generated Dockerfile flow
+koda build --force
+
+# build with a custom Dockerfile
+koda build --dockerfile ./Dockerfile.test --no-cache
+
+# build against OSS development image
+koda build --kong-version dev
+
+# matrix test, serial mode
+koda test run --matrix --mode serial
+
+# follow the whole log directory
+koda tail -f /kong/servroot/logs
+
+# follow a single log file
+koda tail -f /kong/servroot/logs/access.log
+
+# quote globs so the shell does not expand them first
+koda tail -f '/kong/servroot/logs/*'
+
+# generate zsh completion
+koda completion zsh
+```
+
+## Migrating from Pongo
+
+| Pongo | Koda |
+|------|------|
+| `pongo run` | `koda run` |
+| `pongo up` | `koda up` |
+| `pongo down` | `koda down` |
+| `KONG_IMAGE=... pongo run` | `KONG_IMAGE=... koda run` or `koda run --kong-image ...` |
+| `.pongo/pongorc` | `koda.yaml` |
+| `.pongo/<service>.yml` | `services.custom` in `koda.yaml` |
+| `KONG_VERSION=dev-ee pongo run` | `koda run --kong-version dev-ee --edition enterprise` |
+| `KONG_TEST_LICENSE_DATA` setup | Koda mirrors `KONG_LICENSE_DATA` automatically |
+
+## Version and edition selection
+
+Rules:
+
+- 3-part release versions are OSS
+- 4-part release versions are Enterprise
+- `dev` is OSS
+- `dev-ee` is Enterprise
+- empty version defaults to the latest OSS release
+
+Examples:
+
+| Spec | Result |
+|------|------|
+| `3.9.0` | OSS release |
+| `3.9.x` | latest OSS patch in `3.9` |
+| `3.9.1.2` | Enterprise release |
+| `3.9.1.x` | latest Enterprise patch in `3.9.1` |
+| `dev` | OSS development image |
+| `dev-ee` | Enterprise development image |
+
+Typical commands:
+
+```bash
+koda run --kong-version 3.9.0
+koda run --kong-version 3.9.x
+koda run --kong-version 3.9.1.2
+koda run --kong-version dev
+koda run --kong-version dev-ee --edition enterprise
+```
+
+Use `--edition` when you want the command line to stay explicit, or when a custom image makes the intended mode easier to read.
+
+## Custom Kong images
+
+Set a custom base image with `--kong-image` or `KONG_IMAGE`.
+
+```bash
+KONG_IMAGE=kong-ee:local koda run --edition enterprise
+koda run --kong-image my-kong-image:dev --edition oss
+```
+
+Image handling:
+
+- released image: Koda probes the image to discover the effective Kong version and selects matching helpers and test assets
+- `dev` and `dev-ee`: Koda reads `org.opencontainers.image.revision` and builds commit-matched development assets
+- `dev-ee`: requires a local `kong-ee` checkout, auto-detected or provided with `KODA_KONG_EE_SOURCE_DIR`
+
+Build test assets from a local `kong-pongo` checkout first:
+
+```bash
+koda build --pongo
+```
+
+## Test dependencies and custom services
+
+- Postgres is enabled by default
+- Redis is available through `services.redis`
+- custom services live under `services.custom`
+
+`services.custom` fields:
+
+- `image`
+- `command`
+- `ports`
+- `mounts`
+- `alias`
+- `healthcheck.http`
+
+Example:
+
+```yaml
+services:
+  postgres: true
+  redis: true
+  custom:
+    - name: "opa"
+      image: "openpolicyagent/opa:0.44.0-dev-static"
+      alias: "opa"
+      command:
+        - "run"
+        - "--server"
+        - "--addr=http://0.0.0.0:8181"
+        - "/fixture.rego"
+      ports:
+        - "127.0.0.1::8181"
+      mounts:
+        - source: "spec/opa/fixtures/fixture.rego"
+          target: "/fixture.rego"
+          read_only: true
+```
+
+Relative mount paths are resolved from the plugin project root.
+
+## Debugging
+
+```bash
+# verify Docker and config resolution
+koda doctor
+
+# show the default Kong error log
+koda tail
+
+# follow a specific log file
+koda tail -f /kong/servroot/logs/error.log
+
+# follow the whole log directory
+koda tail -f /kong/servroot/logs
+
+# open an interactive shell inside the Kong container
+koda shell
+
+# skip auto bootstrap if the environment is already running
+koda run --auto-up=false -- --output=gtest spec/01-smoke_spec.lua
+
+# force a clean environment
+koda down
+```
+
+## Using Koda in kong-ee
+
+Typical layout:
 
 ```text
 /path/to/
@@ -173,96 +369,95 @@ Koda works well when your plugin lives under a local `kong-ee` checkout, for exa
         kong/
 ```
 
-The plugin directory remains the Koda project root. Point Koda at that plugin with `-C` or `KODA_PROJECT`:
+Point Koda at the plugin root with `-C` or `KODA_PROJECT`.
+
+### Test against a released Enterprise image
 
 ```bash
-./koda doctor -C /path/to/kong-ee/plugins-ee/opa
-./koda run -C /path/to/kong-ee/plugins-ee/opa
+export KONG_LICENSE_DATA="$(tr -d '\n' < /path/to/license.json)"
+koda run -C /path/to/kong-ee/plugins-ee/opa --kong-version 3.14.0.0 --edition enterprise
 ```
 
-For `kong-ee` plugin development there are three useful integration modes.
-
-### 1. Test Against A Released EE Image
-
-Use this when you want to validate plugin compatibility against a published Kong Gateway Enterprise release.
-
-```yaml
-gateway:
-  version: "3.14.0.0"
-  edition: "enterprise"
-  license_path: "/path/to/koda/license.json"
-```
+### Test against your local kong-ee image
 
 ```bash
-./koda run -C /path/to/kong-ee/plugins-ee/opa
+export KONG_LICENSE_DATA="$(tr -d '\n' < /path/to/license.json)"
+koda run -C /path/to/kong-ee/plugins-ee/opa --kong-image kong-ee:local --edition enterprise
 ```
 
-This mode uses Koda's embedded `versions/` registry and the release-backed `kong/kong-test-assets:<version>` helpers.
-
-### 2. Test Against Your Local kong-ee Image
-
-This is the closest equivalent to Pongo's `KONG_IMAGE=... pongo run` workflow and is usually the best fit when `kong-ee` already built an image for your current branch.
-
-If your local image already has a stable name, use it directly:
-
-```bash
-export KONG_LICENSE_DATA="$(tr -d '\n' < /path/to/koda/license.json)"
-./koda run -C /path/to/kong-ee/plugins-ee/opa --edition enterprise --kong-image my-kong-ee-image:local
-```
-
-If the local image name is inconvenient, tag it first:
-
-```bash
-docker tag kong/kong-gateway:3.14.0.0 kong-ee:local
-export KONG_LICENSE_DATA="$(tr -d '\n' < /path/to/koda/license.json)"
-./koda run -C /path/to/kong-ee/plugins-ee/opa --edition enterprise --kong-image kong-ee:local
-```
-
-In this mode Koda probes the image itself to discover the effective Kong version, uses that release's helpers, and builds a separate local test image such as `koda/kong-ee:local-test`.
-
-### 3. Test Against kong-ee Development Images
-
-Use this when you want to follow the same commit-based workflow as Pongo's `dev-ee` support.
+### Test against development images
 
 ```bash
 export KODA_KONG_EE_SOURCE_DIR=/path/to/kong-ee
-export KONG_LICENSE_DATA="$(tr -d '\n' < /path/to/koda/license.json)"
+export KONG_LICENSE_DATA="$(tr -d '\n' < /path/to/license.json)"
 
-./koda build -C /path/to/kong-ee/plugins-ee/opa --kong-version dev-ee --edition enterprise
-./koda run -C /path/to/kong-ee/plugins-ee/opa --kong-version dev-ee --edition enterprise
+koda build -C /path/to/kong-ee/plugins-ee/opa --kong-version dev-ee --edition enterprise
+koda run -C /path/to/kong-ee/plugins-ee/opa --kong-version dev-ee --edition enterprise
 ```
 
-Koda reads the base image's OCI revision label, finds the matching `kong-ee` source tree, prepares commit-matched dev helpers, and then builds the test image.
+Matrix testing:
 
-### Mapping Pongo Concepts
+Range-based matrix:
 
-If the plugin already has a Pongo setup, the migration is usually direct:
+```yaml
+compatibility:
+  min_version: "2.8.0"
+  max_version: "3.9.0"
 
-- `.pongo/pongorc` and `.pongo/<service>.yml` become `services.custom` in `koda.yaml`
-- `KONG_IMAGE=... pongo run` becomes `koda run --kong-image ...`
-- `KONG_VERSION=dev-ee pongo run` becomes `koda run --kong-version dev-ee --edition enterprise`
-- Pongo's enterprise test path expects `KONG_TEST_LICENSE_DATA`; Koda mirrors `KONG_LICENSE_DATA` into that variable automatically
+matrix:
+  concurrency: 4
+```
 
-For enterprise plugins, prefer one of these license flows:
+```bash
+koda test run --matrix
+```
 
-- set `gateway.license_path` in `koda.yaml`
-- set `gateway.license_data` in `koda.yaml`
-- export `KONG_LICENSE_DATA` before invoking `koda`
+Explicit version list:
 
-The last option is usually the best fit for local `kong-ee` workflows and shell scripts.
+```yaml
+matrix:
+  gateway_versions:
+    - "3.4.3"
+    - "3.7.1"
+    - "3.9.0"
+  concurrency: 2
+```
 
-## koda.yaml
+```bash
+koda test run --matrix -- --output=gtest spec/opa
+```
+
+Selection rules:
+
+- `matrix.gateway_versions` wins when it is set
+- otherwise Koda uses `compatibility.min_version` and `compatibility.max_version`
+- if neither yields a range, Koda falls back to all versions in the registry
+- `matrix.concurrency` defaults to `4` when unset or non-positive
+
+Use plain `koda run` for one version, and `koda test run --matrix` when you want the configured version set.
+
+## Windows
+
+- Windows binaries are published
+- Docker Desktop named pipe is auto-detected
+- set `DOCKER_HOST` if Docker is not on the default endpoint
+- PowerShell, Git Bash, and WSL2 all work as long as Docker Desktop can access the project directory
+- run `koda doctor` first on a new machine
+
+## koda.yaml reference
+
+Here is a representative project config:
 
 ```yaml
 version: "2.0"
 project: "my-plugin"
 
 gateway:
-  version: "3.7.x"          # 3.7.1 / 3.7.x / 3.x / latest / dev / dev-ee
-  edition: "oss"            # oss or enterprise
+  version: "3.9.x"         # OSS: 3-part; Enterprise: 4-part; also dev/dev-ee
+  edition: "oss"           # optional when version already implies the edition
 
 compatibility:
-  min_version: "2.8.0"      # Used by koda test run --matrix
+  min_version: "2.8.0"     # used by koda test run --matrix
 
 matrix:
   concurrency: 4
@@ -272,9 +467,6 @@ plugins:
   - name: "my-plugin"
     type: "lua"
     path: "."
-  # - name: "go-plugin"
-  #   type: "go"             # Phase 3: automatic sidecar injection
-  #   path: "./go-plugin"
 
 services:
   postgres: true
@@ -304,34 +496,22 @@ output:
   junit_path: "test-results/junit.xml"
 ```
 
-`services.custom` is the Koda equivalent of Pongo's `.pongo/<service>.yml` dependencies.
-Each custom service gets a deterministic container name in the Koda network and supports:
-
-- `command`: override the container command
-- `ports`: Docker short syntax such as `127.0.0.1::8181`
-- `mounts`: bind or volume mounts, with relative bind paths resolved from the plugin project root
-- `alias`: network alias visible to Kong and other services
-- `healthcheck.http`: optional HTTP readiness probe against a published port
-
-The OPA example above is the direct Koda equivalent of a Pongo setup that enables `--opa`
-from `.pongo/pongorc` and defines the container in `.pongo/opa.yml`.
-
-
-## Environment Variables
+## Environment variables
 
 | Variable | Description |
 |------|------|
-| `KODA_PROJECT` | Plugin project directory (alternative to `-C`) |
-| `KODA_VERSIONS_DIR` | Optional override path to an external `versions/` directory |
-| `KONG_IMAGE` | Custom Kong base image, equivalent to `--kong-image` and Pongo's `KONG_IMAGE=... pongo run` |
-| `KONG_LICENSE_DATA` | Enterprise license |
-| `DOCKER_HOST` | Docker socket (auto-detected) |
+| `KODA_PROJECT` | Plugin project directory, used when `-C` is not provided |
+| `KODA_VERSIONS_DIR` | Override path to an external `versions/` directory |
+| `KODA_KONG_EE_SOURCE_DIR` | Local `kong-ee` checkout for `dev-ee` workflows |
+| `KONG_IMAGE` | Custom Kong base image, equivalent to `--kong-image` |
+| `KONG_LICENSE_DATA` | Enterprise license data |
+| `DOCKER_HOST` | Explicit Docker endpoint override |
 
 ## Roadmap
 
 | Phase | Deliverables |
 |-------|--------|
-| **Phase 1 MVP** | up/run/down/exec/tail/doctor/init; version YAML; charmbracelet/log |
-| **Phase 2 Stabilization** | Concurrent matrix testing; JUnit XML; complete error classification |
-| **Phase 3 Multi-language** | Go/Python/JS sidecars; multi-architecture `target_arch`; GoReleaser release flow |
-| **Phase 4 GA** | `koda init` scaffolding; pongo migration tool; Homebrew tap |
+| **Phase 1 MVP** | up, run, down, exec, tail, doctor, init; version registry; charmbracelet/log |
+| **Phase 2 Stabilization** | concurrent matrix testing; JUnit XML; stronger error classification |
+| **Phase 3 Multi-language** | Go, Python, and JS sidecars; multi-architecture support; GoReleaser release flow |
+| **Phase 4 GA** | richer `koda init` scaffolding; Pongo migration tooling; polished distribution story |
