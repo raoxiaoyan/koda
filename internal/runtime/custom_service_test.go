@@ -5,71 +5,98 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/docker/docker/api/types/mount"
-	"github.com/docker/go-connections/nat"
 	"github.com/kong/koda/internal/config"
 	"github.com/kong/koda/internal/versions"
 )
 
-func TestResolveCustomMountSourceUsesProjectPathForPWD(t *testing.T) {
+func TestExpandCustomServiceValueUsesProjectPathForKodaProject(t *testing.T) {
 	projectPath := "/tmp/plugin"
-	got := resolveCustomMountSource(projectPath, "${PWD}/spec/opa/fixtures/fixture.rego")
+	got := expandCustomServiceValue(projectPath, nil, "${KODA_PROJECT}/spec/opa/fixtures/fixture.rego")
 	want := filepath.Clean("/tmp/plugin/spec/opa/fixtures/fixture.rego")
 	if got != want {
-		t.Fatalf("unexpected mount source\nwant: %q\n got: %q", want, got)
+		t.Fatalf("unexpected expanded value\nwant: %q\n got: %q", want, got)
 	}
 }
 
-func TestCustomServicePortBindingsParsesComposeStyleSpec(t *testing.T) {
-	exposed, bindings, err := customServicePortBindings([]string{"127.0.0.1::8181"})
-	if err != nil {
-		t.Fatalf("customServicePortBindings: %v", err)
+func TestCustomComposeSpecInjectsNamespaceNetworkByDefault(t *testing.T) {
+	env := &Environment{
+		ns: Namespace{Base: "koda-6888bb17-3.9.0"},
+		cfg: &config.ProjectConfig{
+			Services: config.ServicesConfig{
+				CustomCompose: map[string]any{
+					"ocspserver": map[string]any{
+						"image": "busybox:1.36",
+					},
+				},
+			},
+		},
 	}
 
-	port := nat.Port("8181/tcp")
-	if _, ok := exposed[port]; !ok {
-		t.Fatalf("expected exposed port %s", port)
+	spec, err := env.customComposeSpec("/tmp/plugin")
+	if err != nil {
+		t.Fatalf("customComposeSpec: %v", err)
 	}
-	if len(bindings[port]) != 1 {
-		t.Fatalf("expected one port binding for %s, got %d", port, len(bindings[port]))
+
+	services, ok := spec["services"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected services mapping, got %T", spec["services"])
 	}
-	if bindings[port][0].HostIP != "127.0.0.1" {
-		t.Fatalf("expected host IP 127.0.0.1, got %q", bindings[port][0].HostIP)
+	service, ok := services["ocspserver"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected ocspserver mapping, got %T", services["ocspserver"])
 	}
-	if bindings[port][0].HostPort != "" {
-		t.Fatalf("expected random host port, got %q", bindings[port][0].HostPort)
+	networks, ok := service["networks"].([]any)
+	if !ok || len(networks) != 1 || networks[0] != "koda-6888bb17-3.9.0" {
+		t.Fatalf("unexpected service networks: %#v", service["networks"])
+	}
+
+	networkDefs, ok := spec["networks"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected top-level networks mapping, got %T", spec["networks"])
+	}
+	if _, ok := networkDefs["koda-6888bb17-3.9.0"]; !ok {
+		t.Fatalf("expected namespace network definition, got %#v", networkDefs)
 	}
 }
 
-func TestCustomServiceMountsDefaultToBindAndProjectRelativePaths(t *testing.T) {
-	env := &Environment{}
-	service := config.CustomService{
-		Name: "opa",
-		Mounts: []config.ServiceMount{{
-			Source:   "spec/opa/fixtures/fixture.rego",
-			Target:   "/fixture.rego",
-			ReadOnly: true,
-		}},
+func TestComposeProjectNameSanitizesNamespace(t *testing.T) {
+	env := &Environment{ns: Namespace{Base: "Koda-6888BB17-3.9.0"}}
+	if got, want := env.composeProjectName(), "koda-6888bb17-3-9-0"; got != want {
+		t.Fatalf("expected %q, got %q", want, got)
+	}
+}
+
+func TestCustomComposeSpecExpandsConfiguredNetworks(t *testing.T) {
+	env := &Environment{
+		ns: Namespace{Base: "koda-ns"},
+		cfg: &config.ProjectConfig{
+			Services: config.ServicesConfig{
+				CustomCompose: map[string]any{
+					"ocspserver": map[string]any{
+						"image":    "busybox:1.36",
+						"networks": []any{"${NETWORK_NAME}", "external-net"},
+					},
+				},
+			},
+		},
 	}
 
-	mounts, err := env.customServiceMounts("/tmp/plugin", service)
+	spec, err := env.customComposeSpec("/tmp/plugin")
 	if err != nil {
-		t.Fatalf("customServiceMounts: %v", err)
+		t.Fatalf("customComposeSpec: %v", err)
 	}
-	if len(mounts) != 1 {
-		t.Fatalf("expected one mount, got %d", len(mounts))
+
+	services := spec["services"].(map[string]any)
+	service := services["ocspserver"].(map[string]any)
+	networks := service["networks"].([]any)
+	want := []any{"koda-ns", "external-net"}
+	if strings.Join([]string{networks[0].(string), networks[1].(string)}, "\n") != strings.Join([]string{want[0].(string), want[1].(string)}, "\n") {
+		t.Fatalf("unexpected networks: %#v", networks)
 	}
-	if mounts[0].Type != mount.TypeBind {
-		t.Fatalf("expected bind mount, got %q", mounts[0].Type)
-	}
-	if mounts[0].Source != filepath.Clean("/tmp/plugin/spec/opa/fixtures/fixture.rego") {
-		t.Fatalf("unexpected source path %q", mounts[0].Source)
-	}
-	if mounts[0].Target != "/fixture.rego" {
-		t.Fatalf("unexpected target path %q", mounts[0].Target)
-	}
-	if !mounts[0].ReadOnly {
-		t.Fatal("expected mount to be read-only")
+
+	networkDefs := spec["networks"].(map[string]any)
+	if _, ok := networkDefs["external-net"]; !ok {
+		t.Fatalf("expected external network definition, got %#v", networkDefs)
 	}
 }
 

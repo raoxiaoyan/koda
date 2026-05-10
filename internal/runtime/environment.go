@@ -4,12 +4,14 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
+	dockertypes "github.com/docker/docker/api/types"
 	dockernetwork "github.com/docker/docker/api/types/network"
 
 	"github.com/docker/docker/api/types/container"
@@ -19,13 +21,13 @@ import (
 	dockervolume "github.com/docker/docker/api/types/volume"
 	dockerclient "github.com/docker/docker/client"
 	"github.com/docker/docker/pkg/stdcopy"
-	"github.com/docker/go-connections/nat"
 	"github.com/moby/term"
 
 	"github.com/kong/koda/internal/builder"
 	"github.com/kong/koda/internal/config"
 	"github.com/kong/koda/internal/log"
 	"github.com/kong/koda/internal/versions"
+	"gopkg.in/yaml.v3"
 )
 
 // Environment manages the lifecycle of one Koda test environment.
@@ -721,257 +723,191 @@ func (e *Environment) startPostgres(ctx context.Context) error {
 }
 
 func (e *Environment) startCustomServices(ctx context.Context, projectPath string) error {
-	if len(e.cfg.Services.Custom) > 0 {
-		log.Debugf("Custom services resolve relative bind mounts from plugin root %s", projectPath)
+	if len(e.cfg.Services.CustomCompose) == 0 {
+		return nil
 	}
-	for _, service := range e.cfg.Services.Custom {
-		log.Step("Starting custom service %s (%s)", service.Name, service.Image)
-		if err := e.startCustomService(ctx, projectPath, service); err != nil {
-			return fmt.Errorf("%s: %w", service.Name, err)
-		}
 
-		timeout := e.customServiceTimeout(service)
-		log.Step("Waiting for custom service %s (timeout: %s)", service.Name, timeout)
-		if err := e.waitForCustomService(ctx, service, timeout); err != nil {
-			return fmt.Errorf("%s: %w", service.Name, err)
-		}
-		log.Success("Custom service is ready", "service", service.Name)
+	log.Step("Starting compose custom services (%d)", len(e.cfg.Services.CustomCompose))
+	if err := e.startComposeCustomServices(ctx, projectPath); err != nil {
+		return err
 	}
 	return nil
 }
 
-func (e *Environment) startCustomService(ctx context.Context, projectPath string, service config.CustomService) error {
-	if service.Name == "" {
-		return fmt.Errorf("custom service name is required")
-	}
-	if service.Image == "" {
-		return fmt.Errorf("custom service image is required")
-	}
-
-	name := e.ns.ContainerName(service.Name)
-	e.removeContainer(ctx, name) //nolint:errcheck
-
-	if err := e.pullImage(ctx, service.Image); err != nil {
-		return fmt.Errorf("pulling %s: %w", service.Image, err)
-	}
-
-	mounts, err := e.customServiceMounts(projectPath, service)
+func (e *Environment) startComposeCustomServices(ctx context.Context, projectPath string) error {
+	composeFile, err := e.writeCustomComposeFile(projectPath)
 	if err != nil {
 		return err
 	}
-	exposedPorts, portBindings, err := customServicePortBindings(service.Ports)
-	if err != nil {
-		return err
-	}
-	aliases := customServiceAliases(service)
-	if len(aliases) > 0 {
-		log.Debugf("Custom service %s network aliases: %s", service.Name, strings.Join(aliases, ", "))
-	}
-	if len(service.Ports) > 0 {
-		log.Debugf("Custom service %s port specs: %s", service.Name, strings.Join(service.Ports, ", "))
-	}
+	defer os.Remove(composeFile)
 
-	resp, err := e.cli.ContainerCreate(ctx,
-		&container.Config{
-			Image:        service.Image,
-			Cmd:          service.Command,
-			Env:          flattenEnv(service.Env),
-			ExposedPorts: exposedPorts,
-		},
-		&container.HostConfig{
-			Mounts:       mounts,
-			PortBindings: portBindings,
-			NetworkMode:  container.NetworkMode(e.ns.NetworkName()),
-		},
-		&dockernetwork.NetworkingConfig{
-			EndpointsConfig: map[string]*dockernetwork.EndpointSettings{
-				e.ns.NetworkName(): {Aliases: aliases},
-			},
-		},
-		nil,
-		name,
+	cmd := exec.CommandContext(ctx, "docker", "compose", "-f", composeFile, "--project-name", e.composeProjectName(), "up", "-d", "--wait")
+	cmd.Env = append(os.Environ(),
+		"KODA_PROJECT="+projectPath,
+		"NETWORK_NAME="+e.ns.NetworkName(),
 	)
+	output, err := cmd.CombinedOutput()
+	trimmed := strings.TrimSpace(string(output))
+	if trimmed != "" {
+		log.Debugf("docker compose output:\n%s", trimmed)
+	}
 	if err != nil {
-		return fmt.Errorf("creating container: %w", err)
+		if trimmed == "" {
+			return fmt.Errorf("docker compose up: %w", err)
+		}
+		return fmt.Errorf("docker compose up: %w\n%s", err, trimmed)
 	}
-
-	if err := e.cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
-		e.cli.ContainerRemove(context.Background(), resp.ID, container.RemoveOptions{Force: true}) //nolint:errcheck
-		return fmt.Errorf("starting container: %w", err)
-	}
-
 	return nil
 }
 
-func (e *Environment) waitForCustomService(ctx context.Context, service config.CustomService, timeout time.Duration) error {
-	name := e.ns.ContainerName(service.Name)
-	if service.Healthcheck == nil || service.Healthcheck.HTTP == nil {
-		return WaitForContainer(ctx, e.cli, name, timeout)
-	}
+func (e *Environment) composeProjectName() string {
+	replacer := strings.NewReplacer(".", "-", "/", "-", " ", "-")
+	return replacer.Replace(strings.ToLower(e.ns.Base))
+}
 
-	hostPort, err := e.hostPortForContainerPort(ctx, name, service.Healthcheck.HTTP.Port)
+func (e *Environment) writeCustomComposeFile(projectPath string) (string, error) {
+	spec, err := e.customComposeSpec(projectPath)
 	if err != nil {
-		return err
+		return "", err
 	}
 
-	path := service.Healthcheck.HTTP.Path
-	if path == "" {
-		path = "/"
-	}
-	if !strings.HasPrefix(path, "/") {
-		path = "/" + path
+	contents, err := yaml.Marshal(spec)
+	if err != nil {
+		return "", fmt.Errorf("encoding custom compose file: %w", err)
 	}
 
-	client := &http.Client{Timeout: 2 * time.Second}
-	url := "http://" + hostPort + path
-	log.Debugf("Custom service %s HTTP healthcheck: %s", service.Name, url)
-	return waitForHTTPService(ctx, client, url, timeout)
+	file, err := os.CreateTemp("", "koda-custom-compose-*.yaml")
+	if err != nil {
+		return "", fmt.Errorf("creating custom compose file: %w", err)
+	}
+	defer file.Close()
+
+	if _, err := file.Write(contents); err != nil {
+		return "", fmt.Errorf("writing custom compose file: %w", err)
+	}
+	return file.Name(), nil
 }
 
-func (e *Environment) customServiceTimeout(service config.CustomService) time.Duration {
-	if service.Healthcheck != nil && service.Healthcheck.Timeout != "" {
-		if timeout, err := time.ParseDuration(service.Healthcheck.Timeout); err == nil {
-			return timeout
-		}
-		log.Warnf("Invalid custom service health timeout %q for %s, using %s", service.Healthcheck.Timeout, service.Name, e.timeout)
+func (e *Environment) customComposeSpec(projectPath string) (map[string]any, error) {
+	services := map[string]any{}
+	networks := map[string]any{}
+	serviceNames := make([]string, 0, len(e.cfg.Services.CustomCompose))
+	for name := range e.cfg.Services.CustomCompose {
+		serviceNames = append(serviceNames, name)
 	}
-	return e.timeout
+	sort.Strings(serviceNames)
+
+	for _, serviceName := range serviceNames {
+		rawService, ok := e.cfg.Services.CustomCompose[serviceName].(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("services.custom.%s must be a mapping", serviceName)
+		}
+		service := cloneComposeValue(rawService).(map[string]any)
+		normalizedNetworks, err := e.normalizeComposeServiceNetworks(projectPath, service)
+		if err != nil {
+			return nil, fmt.Errorf("services.custom.%s.networks: %w", serviceName, err)
+		}
+		service["networks"] = normalizedNetworks
+		registerComposeNetworks(networks, normalizedNetworks)
+		services[serviceName] = service
+	}
+
+	spec := map[string]any{"services": services}
+	if len(networks) > 0 {
+		spec["networks"] = networks
+	}
+	return spec, nil
 }
 
-func (e *Environment) customServiceMounts(projectPath string, service config.CustomService) ([]mount.Mount, error) {
-	mounts := make([]mount.Mount, 0, len(service.Mounts))
-	for _, configured := range service.Mounts {
-		if configured.Target == "" {
-			return nil, fmt.Errorf("custom service %s mount target is required", service.Name)
-		}
+func (e *Environment) normalizeComposeServiceNetworks(projectPath string, service map[string]any) (any, error) {
+	vars := map[string]string{"NETWORK_NAME": e.ns.NetworkName()}
+	raw, ok := service["networks"]
+	if !ok || raw == nil {
+		return []any{e.ns.NetworkName()}, nil
+	}
 
-		mountType := mount.TypeBind
-		if configured.Type != "" {
-			switch configured.Type {
-			case string(mount.TypeBind):
-				mountType = mount.TypeBind
-			case string(mount.TypeVolume):
-				mountType = mount.TypeVolume
-			default:
-				return nil, fmt.Errorf("custom service %s mount type %q is not supported", service.Name, configured.Type)
+	switch typed := raw.(type) {
+	case []any:
+		out := make([]any, 0, len(typed))
+		for _, item := range typed {
+			name, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("network entries must be strings")
+			}
+			out = append(out, expandCustomServiceValue(projectPath, vars, name))
+		}
+		return out, nil
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for key, value := range typed {
+			out[expandCustomServiceValue(projectPath, vars, key)] = value
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("must be a list or mapping")
+	}
+}
+
+func registerComposeNetworks(networks map[string]any, normalized any) {
+	add := func(name string) {
+		if strings.TrimSpace(name) == "" {
+			return
+		}
+		if _, exists := networks[name]; exists {
+			return
+		}
+		networks[name] = map[string]any{
+			"external": true,
+			"name":     name,
+		}
+	}
+
+	switch typed := normalized.(type) {
+	case []any:
+		for _, item := range typed {
+			if name, ok := item.(string); ok {
+				add(name)
 			}
 		}
-
-		source := configured.Source
-		if source == "" {
-			return nil, fmt.Errorf("custom service %s mount source is required", service.Name)
+	case map[string]any:
+		for key := range typed {
+			add(key)
 		}
-		if mountType == mount.TypeBind {
-			resolvedSource := resolveCustomMountSource(projectPath, source)
-			log.Debugf("Custom service %s bind mount: %s -> %s (plugin root %s)", service.Name, resolvedSource, configured.Target, projectPath)
-			source = resolvedSource
-		} else {
-			log.Debugf("Custom service %s volume mount: %s -> %s", service.Name, source, configured.Target)
-		}
-
-		mounts = append(mounts, mount.Mount{
-			Type:     mountType,
-			Source:   source,
-			Target:   configured.Target,
-			ReadOnly: configured.ReadOnly,
-		})
 	}
-	return mounts, nil
 }
 
-func resolveCustomMountSource(projectPath, source string) string {
-	expanded := os.Expand(source, func(key string) string {
-		if key == "PWD" {
+func cloneComposeValue(raw any) any {
+	switch typed := raw.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for key, value := range typed {
+			out[key] = cloneComposeValue(value)
+		}
+		return out
+	case []any:
+		out := make([]any, len(typed))
+		for i, value := range typed {
+			out[i] = cloneComposeValue(value)
+		}
+		return out
+	default:
+		return raw
+	}
+}
+
+func expandCustomServiceValue(projectPath string, vars map[string]string, value string) string {
+	return os.Expand(value, func(key string) string {
+		switch key {
+		case "PWD", "KODA_PROJECT":
 			return projectPath
+		}
+		if vars != nil {
+			if resolved, ok := vars[key]; ok {
+				return resolved
+			}
 		}
 		return os.Getenv(key)
 	})
-	if filepath.IsAbs(expanded) {
-		return filepath.Clean(expanded)
-	}
-	return filepath.Clean(filepath.Join(projectPath, expanded))
-}
-
-func flattenEnv(env map[string]string) []string {
-	if len(env) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(env))
-	for key, value := range env {
-		out = append(out, key+"="+value)
-	}
-	return out
-}
-
-func customServicePortBindings(specs []string) (nat.PortSet, nat.PortMap, error) {
-	if len(specs) == 0 {
-		return nil, nil, nil
-	}
-
-	exposedPorts, portBindings, err := nat.ParsePortSpecs(specs)
-	if err != nil {
-		return nil, nil, fmt.Errorf("parsing custom service ports: %w", err)
-	}
-	return exposedPorts, portBindings, nil
-}
-
-func customServiceAliases(service config.CustomService) []string {
-	aliases := []string{service.Name}
-	if service.Alias != "" && service.Alias != service.Name {
-		aliases = append(aliases, service.Alias)
-	}
-	return aliases
-}
-
-func (e *Environment) hostPortForContainerPort(ctx context.Context, containerName string, port int) (string, error) {
-	info, err := e.cli.ContainerInspect(ctx, containerName)
-	if err != nil {
-		return "", fmt.Errorf("inspecting %s: %w", containerName, err)
-	}
-	if info.NetworkSettings == nil {
-		return "", fmt.Errorf("container %s has no network settings", containerName)
-	}
-
-	binding := info.NetworkSettings.Ports[nat.Port(fmt.Sprintf("%d/tcp", port))]
-	if len(binding) == 0 {
-		return "", fmt.Errorf("custom service %s does not publish port %d/tcp required by the HTTP healthcheck", containerName, port)
-	}
-
-	hostIP := binding[0].HostIP
-	if hostIP == "" || hostIP == "0.0.0.0" {
-		hostIP = "127.0.0.1"
-	}
-	return hostIP + ":" + binding[0].HostPort, nil
-}
-
-func waitForHTTPService(ctx context.Context, client *http.Client, rawURL string, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case tick := <-ticker.C:
-			if tick.After(deadline) {
-				return fmt.Errorf("timeout waiting for HTTP healthcheck %s after %s", rawURL, timeout)
-			}
-
-			request, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-			if err != nil {
-				return err
-			}
-			response, err := client.Do(request)
-			if err != nil {
-				continue
-			}
-			response.Body.Close()
-			if response.StatusCode >= 200 && response.StatusCode < 400 {
-				return nil
-			}
-		}
-	}
 }
 
 func (e *Environment) runMigrations(ctx context.Context) error {
@@ -1326,7 +1262,7 @@ func (e *Environment) removeNamespaceContainers(ctx context.Context) ([]string, 
 	seen := make(map[string]struct{})
 
 	for _, ctr := range containers {
-		name, ok := matchingNamespaceContainerName(ctr.Names, prefix)
+		name, target, ok := composeManagedContainer(ctr, prefix, e.composeProjectName())
 		if !ok {
 			continue
 		}
@@ -1335,7 +1271,7 @@ func (e *Environment) removeNamespaceContainers(ctx context.Context) ([]string, 
 		}
 		seen[name] = struct{}{}
 
-		if err := e.removeContainer(ctx, name); err != nil {
+		if err := e.removeContainer(ctx, target); err != nil {
 			if !dockerclient.IsErrNotFound(err) {
 				removeErrs = append(removeErrs, fmt.Sprintf("%s: %v", name, err))
 			}
@@ -1348,6 +1284,29 @@ func (e *Environment) removeNamespaceContainers(ctx context.Context) ([]string, 
 		return removed, fmt.Errorf(strings.Join(removeErrs, "; "))
 	}
 	return removed, nil
+}
+
+func composeManagedContainer(ctr dockertypes.Container, prefix, composeProject string) (displayName, target string, ok bool) {
+	if name, matched := matchingNamespaceContainerName(ctr.Names, prefix); matched {
+		return name, name, true
+	}
+	if ctr.Labels["com.docker.compose.project"] != composeProject {
+		return "", "", false
+	}
+	if len(ctr.Names) > 0 {
+		name := strings.TrimPrefix(ctr.Names[0], "/")
+		if name != "" {
+			return name, ctr.ID, true
+		}
+	}
+	if ctr.ID == "" {
+		return "", "", false
+	}
+	shortID := ctr.ID
+	if len(shortID) > 12 {
+		shortID = shortID[:12]
+	}
+	return shortID, ctr.ID, true
 }
 
 func (e *Environment) removeNamespaceVolumes(ctx context.Context) ([]string, error) {

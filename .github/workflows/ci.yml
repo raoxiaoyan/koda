@@ -81,3 +81,47 @@ jobs:
 
       - name: Smoke test run
         run: ./bin/koda test run -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0 -- --output=gtest spec/01-smoke_spec.lua
+
+  custom-service-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build koda
+        run: go build -o ./bin/koda ./cmd/koda
+
+      - name: Custom service up
+        run: ./bin/koda up -C "$PWD/fixtures/custom-service-compose-plugin" --edition oss --kong-version 3.9.0
+
+      - name: Verify custom service container
+        shell: bash
+        run: |
+          set -euo pipefail
+          container_name="$(docker ps \
+            --filter 'label=com.docker.compose.service=ocspserver' \
+            --format '{{.ID}}' | head -n 1)"
+          test -n "$container_name"
+
+          docker inspect "$container_name" --format '{{index .Config.Labels "com.docker.compose.service"}}' | grep '^ocspserver$'
+          docker inspect "$container_name" --format '{{index .Config.Labels "com.docker.compose.project"}}' | grep '^koda-'
+          docker inspect "$container_name" --format '{{.Config.Hostname}}' | grep '^ocspserver$'
+          docker inspect "$container_name" --format '{{.HostConfig.RestartPolicy.Name}}' | grep '^on-failure$'
+          docker inspect "$container_name" --format '{{.Config.StopSignal}}' | grep '^SIGKILL$'
+          docker inspect "$container_name" --format '{{range $name, $_ := .NetworkSettings.Networks}}{{println $name}}{{end}}' | grep '^koda-'
+          docker exec "$container_name" sh -c "grep -q 'ocsp responder fixture' /data/ocsp.txt"
+          curl -fsS http://127.0.0.1:10080/ocsp.txt | grep 'ocsp responder fixture'
+
+      - name: Custom service run
+        run: ./bin/koda run -C "$PWD/fixtures/custom-service-compose-plugin" --edition oss --kong-version 3.9.0 --auto-up=false -- --output=gtest spec/01-smoke_spec.lua
+
+      - name: Custom service down
+        if: always()
+        run: ./bin/koda down -C "$PWD/fixtures/custom-service-compose-plugin" --edition oss --kong-version 3.9.0

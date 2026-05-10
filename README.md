@@ -25,7 +25,7 @@ Koda is a Go-based workbench for Kong plugin development. It follows the same co
 
 - Docker reachable from the host
 - Kong plugin project directory
-- Git only when building Koda from source, using `koda build --pongo`, or working with `dev` and `dev-ee` source flows
+- Git only when building Koda from source, or when development asset flows use a local `kong` or `kong-ee` checkout
 - Go only when building Koda from source
 
 Docker detection:
@@ -174,7 +174,7 @@ Project actions:
 |------|------|
 | `koda init` | Generate `koda.yaml` and `spec/` scaffolding |
 | `koda run [-- busted-args...]` | Run tests inside the Kong container |
-| `koda test run [--matrix] [--mode parallel|serial] [-- busted-args...]` | Run tests once or across a matrix |
+| `koda test run [--matrix] [-- busted-args...]` | Run tests once or across a matrix |
 | `koda exec` / `koda shell` | Open a shell inside the Kong container |
 | `koda tail [file-or-dir-or-glob]` | Read logs or another file from the environment |
 
@@ -192,12 +192,11 @@ Maintenance:
 | Command | Description |
 |------|------|
 | `koda version` | Print Koda version |
-| `koda completion <bash|zsh|fish|powershell>` | Generate shell completion |
 
 Common recipes:
 
 ```bash
-# rebuild generated Dockerfile flow
+# rebuild the test image and refresh the generated Dockerfile
 koda build --force
 
 # build with a custom Dockerfile
@@ -206,8 +205,8 @@ koda build --dockerfile ./Dockerfile.test --no-cache
 # build against OSS development image
 koda build --kong-version dev
 
-# matrix test, serial mode
-koda test run --matrix --mode serial
+# matrix test
+koda test run --matrix
 
 # follow the whole log directory
 koda tail -f /kong/servroot/logs
@@ -217,10 +216,9 @@ koda tail -f /kong/servroot/logs/access.log
 
 # quote globs so the shell does not expand them first
 koda tail -f '/kong/servroot/logs/*'
-
-# generate zsh completion
-koda completion zsh
 ```
+
+Use `koda build --force` when you need a rebuild. `koda up` does not have a `--rebuild` flag.
 
 ## Migrating from Pongo
 
@@ -231,7 +229,7 @@ koda completion zsh
 | `pongo down` | `koda down` |
 | `KONG_IMAGE=... pongo run` | `KONG_IMAGE=... koda run` or `koda run --kong-image ...` |
 | `.pongo/pongorc` | `koda.yaml` |
-| `.pongo/<service>.yml` | `services.custom` in `koda.yaml` |
+| `.pongo/<service>.yml` | `services.custom.<name>` in `koda.yaml` |
 | `KONG_VERSION=dev-ee pongo run` | `koda run --kong-version dev-ee --edition enterprise` |
 | `KONG_TEST_LICENSE_DATA` setup | Koda mirrors `KONG_LICENSE_DATA` automatically |
 
@@ -283,7 +281,7 @@ Image handling:
 - `dev` and `dev-ee`: Koda reads `org.opencontainers.image.revision` and builds commit-matched development assets
 - `dev-ee`: requires a local `kong-ee` checkout, auto-detected or provided with `KODA_KONG_EE_SOURCE_DIR`
 
-Build test assets from a local `kong-pongo` checkout first:
+Build test assets from the upstream `kong-pongo` sources:
 
 ```bash
 koda build --pongo
@@ -293,16 +291,7 @@ koda build --pongo
 
 - Postgres is enabled by default
 - Redis is available through `services.redis`
-- custom services live under `services.custom`
-
-`services.custom` fields:
-
-- `image`
-- `command`
-- `ports`
-- `mounts`
-- `alias`
-- `healthcheck.http`
+- custom services live under `services.custom` as named Docker Compose service definitions
 
 Example:
 
@@ -311,9 +300,8 @@ services:
   postgres: true
   redis: true
   custom:
-    - name: "opa"
+    opa:
       image: "openpolicyagent/opa:0.44.0-dev-static"
-      alias: "opa"
       command:
         - "run"
         - "--server"
@@ -321,13 +309,15 @@ services:
         - "/fixture.rego"
       ports:
         - "127.0.0.1::8181"
-      mounts:
-        - source: "spec/opa/fixtures/fixture.rego"
-          target: "/fixture.rego"
-          read_only: true
+      volumes:
+        - "${KODA_PROJECT}/spec/opa/fixtures/fixture.rego:/fixture.rego:ro"
+      networks:
+        - "${NETWORK_NAME}"
 ```
 
-Relative mount paths are resolved from the plugin project root.
+Each `services.custom.<name>` entry is passed through to `docker compose` as a standard Compose service definition. Use normal Compose service fields such as `image`, `build`, `command`, `environment`, `volumes`, `ports`, `restart`, `healthcheck`, and `networks`.
+
+Use `${KODA_PROJECT}` for host-side paths inside `volumes`; plain relative paths are not rewritten to the plugin root.
 
 ## Debugging
 
@@ -371,28 +361,56 @@ Typical layout:
 
 Point Koda at the plugin root with `-C` or `KODA_PROJECT`.
 
-### Test against a released Enterprise image
+### Basic setup
+
+```bash
+export KODA_PROJECT=/path/to/kong-ee/plugins-ee/opa
+
+koda doctor
+```
+
+For enterprise plugin work, one of these license flows is usually enough:
+
+- set `gateway.license_path` in `koda.yaml`
+- set `gateway.license_data` in `koda.yaml`
+- export `KONG_LICENSE_DATA` before invoking `koda`
+
+Koda mirrors `KONG_LICENSE_DATA` into `KONG_TEST_LICENSE_DATA` automatically, so the same license value works for both Gateway startup and Kong's test helpers.
+
+With `KODA_PROJECT` set, the common `kong-ee` workflows look like this.
+
+### 1. Test Against A Released EE Image
+
+Use this when you want to validate plugin compatibility against a published Kong Gateway Enterprise release.
+
+```yaml
+gateway:
+  version: "3.14.0.0"
+  edition: "enterprise"
+  license_path: "/path/to/license.json"
+```
+
+```bash
+koda run
+```
+
+### 2. Test Against A Local EE Image
+
+Use this when you already have a local Enterprise image such as `kong-ee:local`.
 
 ```bash
 export KONG_LICENSE_DATA="$(tr -d '\n' < /path/to/license.json)"
-koda run -C /path/to/kong-ee/plugins-ee/opa --kong-version 3.14.0.0 --edition enterprise
+koda run --kong-image kong-ee:local --edition enterprise
 ```
 
-### Test against your local kong-ee image
-
-```bash
-export KONG_LICENSE_DATA="$(tr -d '\n' < /path/to/license.json)"
-koda run -C /path/to/kong-ee/plugins-ee/opa --kong-image kong-ee:local --edition enterprise
-```
-
-### Test against development images
+### 3. Test Against Development Images
 
 ```bash
 export KODA_KONG_EE_SOURCE_DIR=/path/to/kong-ee
 export KONG_LICENSE_DATA="$(tr -d '\n' < /path/to/license.json)"
 
-koda build -C /path/to/kong-ee/plugins-ee/opa --kong-version dev-ee --edition enterprise
-koda run -C /path/to/kong-ee/plugins-ee/opa --kong-version dev-ee --edition enterprise
+koda build --kong-version dev-ee --edition enterprise
+koda run --kong-version dev-ee --edition enterprise
 ```
 
 Matrix testing:
@@ -461,7 +479,6 @@ compatibility:
 
 matrix:
   concurrency: 4
-  continue_on_failure: true
 
 plugins:
   - name: "my-plugin"
@@ -472,9 +489,8 @@ services:
   postgres: true
   redis: false
   custom:
-    - name: "opa"
+    opa:
       image: "openpolicyagent/opa:0.44.0-dev-static"
-      alias: "opa"
       command:
         - "run"
         - "--server"
@@ -482,10 +498,10 @@ services:
         - "/fixture.rego"
       ports:
         - "127.0.0.1::8181"
-      mounts:
-        - source: "spec/opa/fixtures/fixture.rego"
-          target: "/fixture.rego"
-          read_only: true
+      volumes:
+        - "${KODA_PROJECT}/spec/opa/fixtures/fixture.rego:/fixture.rego:ro"
+      networks:
+        - "${NETWORK_NAME}"
 
 kong_config:
   env:
@@ -496,7 +512,17 @@ output:
   junit_path: "test-results/junit.xml"
 ```
 
-## Environment variables
+Custom services live under `services.custom` as named Docker Compose service definitions.
+
+Each `services.custom.<name>` entry is passed through to `docker compose` as a standard Compose service definition. Use normal Compose service fields such as `image`, `build`, `command`, `environment`, `volumes`, `ports`, `restart`, `healthcheck`, and `networks`.
+
+Koda injects two variables into that compose run:
+
+- `${KODA_PROJECT}` resolves to the plugin project root
+- `${NETWORK_NAME}` resolves to the Koda namespace network created for the current environment
+
+
+## Environment Variables
 
 | Variable | Description |
 |------|------|
