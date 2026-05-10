@@ -1,0 +1,41 @@
+version: "2.0"
+project: "koda-custom-service-plugin"
+
+gateway:
+  version: "3.9.0"
+  edition: "oss"
+
+services:
+  postgres: false
+  custom:
+    ocspserver:
+      hostname: "ocspserver"
+      build: "${KODA_PROJECT}/spec/fixtures/ocsp-responder-docker"
+      volumes:
+        - "${KODA_PROJECT}/spec/fixtures/ocsp-responder-docker/certificates:/data:ro"
+      restart: "on-failure"
+      stop_signal: "SIGKILL"
+      ports:
+        - "127.0.0.1:2560:2560"
+        - "127.0.0.1:10080:10080"
+      networks:
+        - "${NETWORK_NAME}"
+      healthcheck:
+        test:
+          - "CMD-SHELL"
+          - "wget -q -O - http://127.0.0.1:10080/ocsp.txt | grep -q 'ocsp responder fixture'"
+        interval: "2s"
+        timeout: "5s"
+        retries: 15
+
+plugins:
+  - name: "koda-smoke"
+    type: "lua"
+    path: "."
+
+test:
+  spec_dir: "spec"
+
+output:
+  show_error_log: true
+  error_log_tail: 50

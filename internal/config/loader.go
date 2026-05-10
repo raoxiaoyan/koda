@@ -4,8 +4,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 
 	"github.com/spf13/viper"
+	"gopkg.in/yaml.v3"
 )
 
 type LoadMetadata struct {
@@ -67,7 +70,93 @@ func Load(projectRoot string) (*ProjectConfig, LoadMetadata, error) {
 		return nil, meta, fmt.Errorf("parsing koda.yaml: %w", err)
 	}
 
+	raw, err := loadRawConfig(meta.ConfigFilePath)
+	if err != nil {
+		return nil, meta, err
+	}
+
+	customCompose, err := normalizeCustomServices(raw["services"])
+	if err != nil {
+		return nil, meta, fmt.Errorf("parsing services: %w", err)
+	}
+	cfg.Services.CustomCompose = customCompose
+
 	return cfg, meta, nil
+}
+
+func loadRawConfig(configPath string) (map[string]any, error) {
+	if strings.TrimSpace(configPath) == "" {
+		return nil, nil
+	}
+
+	contents, err := os.ReadFile(configPath)
+	if err != nil {
+		return nil, fmt.Errorf("reading raw koda.yaml: %w", err)
+	}
+
+	raw := map[string]any{}
+	if err := yaml.Unmarshal(contents, &raw); err != nil {
+		return nil, fmt.Errorf("decoding raw koda.yaml: %w", err)
+	}
+	return raw, nil
+}
+
+var builtinServiceKeys = map[string]struct{}{
+	"postgres":  {},
+	"redis":     {},
+	"cassandra": {},
+	"grpcbin":   {},
+	"custom":    {},
+}
+
+func normalizeCustomServices(rawServices any) (map[string]any, error) {
+	if rawServices == nil {
+		return nil, nil
+	}
+
+	servicesMap, ok := rawServices.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("services must be a mapping")
+	}
+
+	unsupported := make([]string, 0, len(servicesMap))
+	for key := range servicesMap {
+		if _, known := builtinServiceKeys[key]; known {
+			continue
+		}
+		unsupported = append(unsupported, key)
+	}
+	sort.Strings(unsupported)
+	if len(unsupported) > 0 {
+		return nil, fmt.Errorf("unsupported services entries %s; define custom services under services.custom.<name>", strings.Join(unsupported, ", "))
+	}
+
+	return parseCustomComposeServices(servicesMap["custom"])
+}
+
+func parseCustomComposeServices(raw any) (map[string]any, error) {
+	if raw == nil {
+		return nil, nil
+	}
+
+	switch typed := raw.(type) {
+	case []any:
+		return nil, fmt.Errorf("services.custom list syntax is no longer supported; use services.custom.<name>")
+	case map[string]any:
+		serviceNames := make([]string, 0, len(typed))
+		for serviceName := range typed {
+			serviceNames = append(serviceNames, serviceName)
+		}
+		sort.Strings(serviceNames)
+		for _, serviceName := range serviceNames {
+			if _, ok := typed[serviceName].(map[string]any); !ok {
+				return nil, fmt.Errorf("services.custom.%s must be a mapping", serviceName)
+			}
+		}
+		return typed, nil
+	default:
+		return nil, fmt.Errorf("services.custom must be a mapping of service names to Docker Compose service definitions")
+	}
 }
 
 // ConfigPath returns the expected path of koda.yaml for display purposes.

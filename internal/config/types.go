@@ -89,43 +89,11 @@ type PluginConfig struct {
 
 // ServicesConfig declares which backing services to start.
 type ServicesConfig struct {
-	Postgres  bool            `yaml:"postgres"  mapstructure:"postgres"`
-	Redis     bool            `yaml:"redis"     mapstructure:"redis"`
-	Cassandra bool            `yaml:"cassandra" mapstructure:"cassandra"`
-	Grpcbin   bool            `yaml:"grpcbin"   mapstructure:"grpcbin"`
-	Custom    []CustomService `yaml:"custom"    mapstructure:"custom"`
-}
-
-// CustomService is a user-defined dependency container.
-type CustomService struct {
-	Name        string             `yaml:"name"        mapstructure:"name"`
-	Image       string             `yaml:"image"       mapstructure:"image"`
-	Alias       string             `yaml:"alias"       mapstructure:"alias"`
-	Command     []string           `yaml:"command"     mapstructure:"command"`
-	Ports       []string           `yaml:"ports"       mapstructure:"ports"`
-	Mounts      []ServiceMount     `yaml:"mounts"      mapstructure:"mounts"`
-	Env         map[string]string  `yaml:"env"         mapstructure:"env"`
-	Healthcheck *HealthcheckConfig `yaml:"healthcheck" mapstructure:"healthcheck"`
-}
-
-// ServiceMount binds a host path or volume into a custom dependency container.
-type ServiceMount struct {
-	Type     string `yaml:"type"      mapstructure:"type"`
-	Source   string `yaml:"source"    mapstructure:"source"`
-	Target   string `yaml:"target"    mapstructure:"target"`
-	ReadOnly bool   `yaml:"read_only" mapstructure:"read_only"`
-}
-
-// HealthcheckConfig describes how to probe a custom service.
-type HealthcheckConfig struct {
-	HTTP    *HTTPHealthcheck `yaml:"http"    mapstructure:"http"`
-	Timeout string           `yaml:"timeout" mapstructure:"timeout"`
-}
-
-// HTTPHealthcheck polls an HTTP endpoint.
-type HTTPHealthcheck struct {
-	Path string `yaml:"path" mapstructure:"path"`
-	Port int    `yaml:"port" mapstructure:"port"`
+	Postgres      bool           `yaml:"postgres"  mapstructure:"postgres"`
+	Redis         bool           `yaml:"redis"     mapstructure:"redis"`
+	Cassandra     bool           `yaml:"cassandra" mapstructure:"cassandra"`
+	Grpcbin       bool           `yaml:"grpcbin"   mapstructure:"grpcbin"`
+	CustomCompose map[string]any `yaml:"-"         mapstructure:"-"`
 }
 
 // KongEnvConfig holds extra environment variables injected into Kong containers.
