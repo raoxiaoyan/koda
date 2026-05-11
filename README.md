@@ -6,9 +6,8 @@ Koda is a Go-based workbench for Kong plugin development. It follows the same co
 
 - [Requirements](#requirements)
 - [Installation](#installation)
-- [Update](#update)
+- [Quick Start](#quick-start)
 - [Configuration](#configuration)
-- [Do a test run](#do-a-test-run)
 - [Command reference](#command-reference)
 - [Migrating from Pongo](#migrating-from-pongo)
 - [Version and edition selection](#version-and-edition-selection)
@@ -41,13 +40,6 @@ Docker detection:
 brew install raoxiaoyan/koda/koda
 ```
 
-or
-
-```bash
-brew tap raoxiaoyan/koda
-brew install koda
-```
-
 ### Install script
 
 ```bash
@@ -60,15 +52,6 @@ Specific version:
 curl -fsSL https://raw.githubusercontent.com/raoxiaoyan/koda/main/install.sh | KODA_VERSION=v0.2.0 sh
 ```
 
-Release archives:
-
-- `koda_darwin_amd64.tar.gz`
-- `koda_darwin_arm64.tar.gz`
-- `koda_linux_amd64.tar.gz`
-- `koda_linux_arm64.tar.gz`
-- `koda_windows_amd64.zip`
-- `koda_windows_arm64.zip`
-
 ### Build from source
 
 ```bash
@@ -77,16 +60,45 @@ cd koda
 sh build.sh
 ```
 
-## Update
+## Quick Start
 
-- Homebrew: `brew upgrade koda`
-- Install script: rerun the install command
-- Source checkout:
+Inside a plugin repository:
 
 ```bash
-git pull
-sh build.sh
+koda init
+koda doctor
+koda up --kong-version 3.9.0
+koda run
+koda down
 ```
+
+Explicit example:
+
+```bash
+git clone https://github.com/Kong/kong-plugin.git
+cd kong-plugin
+
+koda init
+koda doctor
+koda up --kong-version 3.9.0
+koda run
+koda run -- --output=gtest spec/01-smoke_spec.lua
+koda down
+```
+
+If the plugin lives somewhere else, point Koda at it with `-C` or `KODA_PROJECT`:
+
+```bash
+koda run -C /path/to/plugin
+KODA_PROJECT=/path/to/plugin koda run
+```
+
+Path handling after `--`:
+
+- `spec/opa`
+- `spec/01-smoke_spec.lua`
+
+Koda rewrites those project-local paths to the mounted container path automatically.
 
 ## Configuration
 
@@ -115,44 +127,6 @@ Common inputs:
 | `--edition`, `gateway.edition` | `oss` or `enterprise` |
 | `--kong-image`, `KONG_IMAGE` | custom Kong base image |
 | `KONG_LICENSE_DATA`, `gateway.license_path`, `gateway.license_data` | Enterprise license |
-
-## Do a test run
-
-Inside a plugin repository:
-
-```bash
-koda init
-koda doctor
-koda up --kong-version 3.9.0
-koda run
-koda down
-```
-
-Explicit example:
-
-```bash
-git clone https://github.com/Kong/kong-plugin.git
-cd kong-plugin
-
-koda init
-koda doctor
-koda up --kong-version 3.9.0
-koda run
-koda run -- --output=gtest spec/01-smoke_spec.lua
-koda down
-```
-
-Project selection:
-
-- use `-C /path/to/plugin`
-- or `KODA_PROJECT=/path/to/plugin`
-
-Path handling after `--`:
-
-- `spec/opa`
-- `spec/01-smoke_spec.lua`
-
-Koda rewrites those project-local paths to the mounted container path automatically.
 
 ## Command reference
 
