@@ -165,6 +165,7 @@ Maintenance:
 
 | Command | Description |
 |------|------|
+| `koda completion <bash|zsh|fish|powershell>` | Generate shell completion |
 | `koda version` | Print Koda version |
 
 Common recipes:
@@ -181,6 +182,9 @@ koda build --kong-version dev
 
 # matrix test
 koda test run --matrix
+
+# generate zsh completion
+koda completion zsh
 
 # follow the whole log directory
 koda tail -f /kong/servroot/logs
