@@ -853,8 +853,9 @@ The test image is built once and cached by Docker. Use this command to:
   - Rebuild after a Kong version update
 
 Development aliases:
-	- dev/dev-ee automatically resolve the base image revision label and build commit-matched Kong dev assets
-	- dev-ee requires a local kong-ee checkout, auto-detected from common sibling paths or set via KODA_KONG_EE_SOURCE_DIR
+	- dev/dev-ee automatically resolve the base image revision label and prefer a matching prebuilt development assets image
+	- if no matching companion assets image is available, Koda falls back to building commit-matched development assets from source
+	- dev-ee source fallback requires a local kong-ee checkout, auto-detected from common sibling paths or set via KODA_KONG_EE_SOURCE_DIR
 
 Examples:
   koda build                                  # build with embedded Dockerfile
@@ -920,18 +921,9 @@ Examples:
 			if kv.IsDevelopmentAlias() {
 				sourceRepo := kv.DevelopmentSourceRepo()
 				sourceDir := builder.ResolveLocalRepoDir(sourceRepo, e.projectPath, e.versionsDir)
-				if effectiveNoCache && builder.ImageExists(ctx, e.cli, testAssetsImg) {
-					log.Step("Removing cached image %s (forced rebuild)", testAssetsImg)
-					if _, err := e.cli.ImageRemove(ctx, testAssetsImg, image.RemoveOptions{Force: true}); err != nil {
-						log.Warnf("Could not remove %s: %v", testAssetsImg, err)
-					}
-				}
-				if effectiveNoCache || !builder.ImageExists(ctx, e.cli, testAssetsImg) {
-					log.Step("Building development assets image %s", testAssetsImg)
-					if err := builder.BuildDevelopmentAssetsImage(ctx, e.cli, baseImg, sourceRepo, runtimeEnv.DevelopmentRevision(), testAssetsImg, sourceDir, effectiveNoCache); err != nil {
-						log.ClassifyError(err)
-						return err
-					}
+				if err := builder.EnsureDevelopmentAssetsImage(ctx, e.cli, baseImg, sourceRepo, runtimeEnv.DevelopmentRevision(), testAssetsImg, sourceDir, effectiveNoCache); err != nil {
+					log.ClassifyError(err)
+					return err
 				}
 			} else if usePongo {
 

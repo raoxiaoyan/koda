@@ -123,17 +123,11 @@ func (e *Environment) Up(ctx context.Context, projectPath string) error {
 	if err != nil {
 		return fmt.Errorf("resolving test image refs: %w", err)
 	}
-	if e.kv.IsDevelopmentAlias() && !builder.ImageExists(ctx, e.cli, testImg) && !builder.ImageExists(ctx, e.cli, testAssetsImg) {
+	if e.kv.IsDevelopmentAlias() && !builder.ImageExists(ctx, e.cli, testImg) {
 		sourceRepo := e.kv.DevelopmentSourceRepo()
 		sourceDir := builder.ResolveLocalRepoDir(sourceRepo, projectPath, e.versionsDir)
-		if sourceDir != "" {
-			log.Infof("Development assets source: local %s checkout at %s", sourceRepo, sourceDir)
-		} else {
-			log.Infof("Development assets source: GitHub archive for %s at commit %s", sourceRepo, e.DevelopmentRevision())
-		}
-		log.Step("Building development assets image %s", testAssetsImg)
-		if err := builder.BuildDevelopmentAssetsImage(ctx, e.cli, baseImg, sourceRepo, e.DevelopmentRevision(), testAssetsImg, sourceDir, false); err != nil {
-			return fmt.Errorf("building development assets image: %w", err)
+		if err := builder.EnsureDevelopmentAssetsImage(ctx, e.cli, baseImg, sourceRepo, e.DevelopmentRevision(), testAssetsImg, sourceDir, false); err != nil {
+			return fmt.Errorf("ensuring development assets image: %w", err)
 		}
 	}
 

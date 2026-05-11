@@ -256,10 +256,11 @@ koda run --kong-image my-kong-image:dev --edition oss
 Image handling:
 
 - released image: Koda probes the image to discover the effective Kong version and selects matching helpers and test assets
-- `dev` and `dev-ee`: Koda reads `org.opencontainers.image.revision` and builds commit-matched development assets
-- `dev-ee`: requires a local `kong-ee` checkout, auto-detected or provided with `KODA_KONG_EE_SOURCE_DIR`
+- `dev` and `dev-ee`: Koda reads `org.opencontainers.image.revision` and prefers a matching companion assets image such as `kong/kong-test-assets:dev-ee-<revision>`
+- if no matching companion assets image is available, Koda falls back to building commit-matched development assets from source
+- `dev-ee` source fallback requires a local `kong-ee` checkout, auto-detected or provided with `KODA_KONG_EE_SOURCE_DIR`
 
-Build test assets from the upstream `kong-pongo` sources:
+Build test assets from `kong-pongo` sources when you need to create them locally:
 
 ```bash
 koda build --pongo
@@ -506,7 +507,7 @@ Koda injects two variables into that compose run:
 |------|------|
 | `KODA_PROJECT` | Plugin project directory, used when `-C` is not provided |
 | `KODA_VERSIONS_DIR` | Override path to an external `versions/` directory |
-| `KODA_KONG_EE_SOURCE_DIR` | Local `kong-ee` checkout for `dev-ee` workflows |
+| `KODA_KONG_EE_SOURCE_DIR` | Local `kong-ee` checkout used when `dev-ee` falls back to source-built assets |
 | `KONG_IMAGE` | Custom Kong base image, equivalent to `--kong-image` |
 | `KONG_LICENSE_DATA` | Enterprise license data |
 | `DOCKER_HOST` | Explicit Docker endpoint override |

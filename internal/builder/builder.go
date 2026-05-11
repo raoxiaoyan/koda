@@ -19,6 +19,7 @@ import (
 
 	"github.com/docker/docker/api/types"
 	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/api/types/image"
 	dockerclient "github.com/docker/docker/client"
 	"github.com/docker/docker/pkg/stdcopy"
 	"github.com/kong/koda/internal/log"
@@ -117,6 +118,58 @@ func DevelopmentTestAssetsImageTag(alias, revision string) string {
 func ImageExists(ctx context.Context, cli *dockerclient.Client, imageRef string) bool {
 	_, _, err := cli.ImageInspectWithRaw(ctx, imageRef)
 	return err == nil
+}
+
+// EnsureDevelopmentAssetsImage makes sure the companion development test-assets image is available.
+// It prefers a prebuilt image from the registry and falls back to a source build only when needed.
+func EnsureDevelopmentAssetsImage(ctx context.Context, cli *dockerclient.Client, baseImage, sourceRepo, commit, targetImage, localRepoDir string, refresh bool) error {
+	if refresh && ImageExists(ctx, cli, targetImage) {
+		log.Step("Removing cached image %s (forced rebuild)", targetImage)
+		if _, err := cli.ImageRemove(ctx, targetImage, image.RemoveOptions{Force: true}); err != nil {
+			log.Warnf("Could not remove %s: %v", targetImage, err)
+		}
+	}
+
+	if !refresh && ImageExists(ctx, cli, targetImage) {
+		log.Debugf("Development assets image %s found in local cache", targetImage)
+		return nil
+	}
+
+	log.Step("Pulling development assets image %s", targetImage)
+	pullErr := pullImage(ctx, cli, targetImage)
+	if pullErr == nil {
+		log.Success("Development assets image ready", "image", targetImage, "source", "registry")
+		return nil
+	}
+	log.Debugf("Could not pull development assets image %s: %v", targetImage, pullErr)
+
+	if localRepoDir != "" {
+		log.Infof("Development assets source: local %s checkout at %s", sourceRepo, localRepoDir)
+	} else {
+		log.Infof("Development assets source: GitHub archive for %s at commit %s", sourceRepo, commit)
+	}
+	log.Step("Building development assets image %s", targetImage)
+	if buildErr := BuildDevelopmentAssetsImage(ctx, cli, baseImage, sourceRepo, commit, targetImage, localRepoDir, refresh); buildErr != nil {
+		return fmt.Errorf("pulling prebuilt development assets image %s failed: %w; fallback source build failed: %v", targetImage, pullErr, buildErr)
+	}
+
+	return nil
+}
+
+func pullImage(ctx context.Context, cli *dockerclient.Client, imageRef string) error {
+	_, _, err := cli.ImageInspectWithRaw(ctx, imageRef)
+	if err == nil {
+		log.Debugf("Image %s found in local cache", imageRef)
+		return nil
+	}
+
+	reader, err := cli.ImagePull(ctx, imageRef, image.PullOptions{})
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+
+	return log.StreamPullOutput(reader, imageRef)
 }
 
 // EnsureTestImage checks for a cached test image and builds one if absent.
