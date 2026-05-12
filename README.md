@@ -321,7 +321,7 @@ Use `${KODA_PROJECT}` for host-side paths inside `volumes`; plain relative paths
 
 ## Spec assets and cache
 
-The Kong spec tree (`helpers`, `fixtures`, `bin/busted`) is not baked into the test image. Koda materializes it into a host-side cache at runtime and bind-mounts it at `/kong` inside containers. This keeps the test image small, makes it easy to swap which spec sources you test against, and lets you edit a local Kong checkout and rerun tests without rebuilding.
+The Kong spec tree (`helpers`, `fixtures`, `bin/busted`) is not baked into the test image. Koda materializes it into a host-side cache at runtime, syncs that cache into a Docker-managed assets volume, and mounts that volume at `/kong` inside containers. This keeps the test image small, makes it easy to swap which spec sources you test against, and lets you edit a local Kong checkout and rerun tests without rebuilding.
 
 Sources (set `assets.source` in `koda.yaml` or pass `--assets` / `--assets-source`):
 
@@ -336,7 +336,7 @@ Sources (set `assets.source` in `koda.yaml` or pass `--assets` / `--assets-sourc
 | `path` | `ref` | Mode | What koda does |
 |---|---|---|---|
 | set | set | `snapshot` | `git archive <ref>` from the checkout, frozen content |
-| set | — | `live` | Walk the worktree on every `koda run`, apply the selector, re-sync the assets volume so saves are picked up |
+| set | — | `live` | Re-evaluate the worktree on every `koda run`, apply the selector, and refresh the assets volume when the selected tree changes |
 | — | set | `remote` | OSS only — pull `codeload.github.com/Kong/kong/tar.gz/<ref>`. Enterprise (`kong-ee`) errors fast because codeload requires auth |
 | — | — | `auto` | Probe `KODA_KONG[_EE]_SOURCE_DIR` / `<project>/../{kong,kong-ee}/.git` by edition, then fall through to `live` |
 
