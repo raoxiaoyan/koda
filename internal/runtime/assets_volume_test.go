@@ -2,6 +2,8 @@ package runtime
 
 import (
 	"archive/tar"
+	"context"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -103,5 +105,134 @@ func TestKongMountsUseAssetsVolume(t *testing.T) {
 	}
 	if mounts[1].Type != mount.TypeVolume || mounts[1].Source != env.runtimeVolumeName() {
 		t.Fatalf("expected runtime volume mount to remain second, got %#v", mounts[1])
+	}
+}
+
+// ─── assetsSyncImage: no Docker Hub dependency ───────────────────────────────
+
+// TestAssetsSyncImageIsKongTestImage verifies that the throwaway container used
+// during volume seeding reuses the locally-built Kong test image rather than
+// pulling a separate image from Docker Hub. This is the regression test for the
+// busybox:latest dependency that was introduced with the assets-volume path.
+func TestAssetsSyncImageIsKongTestImage(t *testing.T) {
+	env := newDetectionEnv(t, "oss", "", "", "/tmp/proj", "3.9.0")
+	want := env.kongImage()
+	got := env.assetsSyncImage()
+	if got != want {
+		t.Errorf("assetsSyncImage() = %q, want kongImage() = %q", got, want)
+	}
+	if got == "busybox:latest" {
+		t.Errorf("assetsSyncImage must not be busybox:latest: " +
+			"that adds an implicit Docker Hub dependency to every first sync")
+	}
+}
+
+func TestAssetsSyncImageEnterpriseIsKongTestImage(t *testing.T) {
+	env := newDetectionEnv(t, "enterprise", "", "", "/tmp/proj", "3.9.1.0")
+	want := env.kongImage()
+	got := env.assetsSyncImage()
+	if got != want {
+		t.Errorf("assetsSyncImage() = %q, want kongImage() = %q (enterprise)", got, want)
+	}
+}
+
+// ─── seedAssetsVolume: descriptor-after-copy and cleanup-on-failure ──────────
+
+// makeSeedOps returns instrumented remove/create/copy stubs. copyErr controls
+// which copy call (1-indexed) returns an error; 0 means all succeed.
+func makeSeedOps(t *testing.T, copyErrOn int) (
+	removes *int,
+	creates *[]string,
+	copies *int,
+	removeFn func(context.Context) error,
+	createFn func(context.Context, string) error,
+	copyFn func(context.Context) error,
+) {
+	t.Helper()
+	removeCount := 0
+	createArgs := []string{}
+	copyCount := 0
+	return &removeCount, &createArgs, &copyCount,
+		func(_ context.Context) error { removeCount++; return nil },
+		func(_ context.Context, d string) error { createArgs = append(createArgs, d); return nil },
+		func(_ context.Context) error {
+			copyCount++
+			if copyErrOn > 0 && copyCount == copyErrOn {
+				return fmt.Errorf("injected copy error")
+			}
+			return nil
+		}
+}
+
+// TestSeedAssetsVolumeFirstCopyFailureRemovesVolume is the regression test for
+// the bug: if the first copy fails the volume must be removed so the next run
+// doesn't see a volume with a matching descriptor label and skip the resync.
+func TestSeedAssetsVolumeFirstCopyFailureRemovesVolume(t *testing.T) {
+	removes, creates, copies, removeFn, createFn, copyFn := makeSeedOps(t, 1)
+
+	err := seedAssetsVolume(context.Background(), "abc123", removeFn, createFn, copyFn)
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+
+	// initial remove + cleanup remove after first-copy failure = 2
+	if *removes != 2 {
+		t.Errorf("removes: got %d, want 2 (initial + cleanup)", *removes)
+	}
+	// only one create, with empty descriptor (phase 1)
+	if len(*creates) != 1 || (*creates)[0] != "" {
+		t.Errorf("creates: got %v, want [\"\"]", *creates)
+	}
+	if *copies != 1 {
+		t.Errorf("copies: got %d, want 1", *copies)
+	}
+}
+
+// TestSeedAssetsVolumeSecondCopyFailureRemovesLabelledVolume verifies that if
+// the stamp-phase copy fails the labelled volume is removed, preventing a
+// descriptor label from persisting on an incompletely-seeded volume.
+func TestSeedAssetsVolumeSecondCopyFailureRemovesLabelledVolume(t *testing.T) {
+	const descriptor = "abc123"
+	removes, creates, copies, removeFn, createFn, copyFn := makeSeedOps(t, 2)
+
+	err := seedAssetsVolume(context.Background(), descriptor, removeFn, createFn, copyFn)
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+
+	// initial remove + stamp remove + cleanup remove = 3
+	if *removes != 3 {
+		t.Errorf("removes: got %d, want 3 (initial + stamp + cleanup)", *removes)
+	}
+	// two creates: phase-1 empty, phase-2 with descriptor
+	if len(*creates) != 2 || (*creates)[0] != "" || (*creates)[1] != descriptor {
+		t.Errorf("creates: got %v, want [\"\", %q]", *creates, descriptor)
+	}
+	if *copies != 2 {
+		t.Errorf("copies: got %d, want 2", *copies)
+	}
+}
+
+// TestSeedAssetsVolumeSuccessStampsDescriptorAfterCopy verifies the happy path:
+// the descriptor label is set only on the second create (after a verified copy),
+// never on the first create.
+func TestSeedAssetsVolumeSuccessStampsDescriptorAfterCopy(t *testing.T) {
+	const descriptor = "abc123"
+	removes, creates, copies, removeFn, createFn, copyFn := makeSeedOps(t, 0)
+
+	if err := seedAssetsVolume(context.Background(), descriptor, removeFn, createFn, copyFn); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// initial remove + stamp remove = 2
+	if *removes != 2 {
+		t.Errorf("removes: got %d, want 2 (initial + stamp)", *removes)
+	}
+	// phase-1 create has empty descriptor; phase-2 create carries the real one
+	if len(*creates) != 2 || (*creates)[0] != "" || (*creates)[1] != descriptor {
+		t.Errorf("creates: got %v, want [\"\", %q]", *creates, descriptor)
+	}
+	if *copies != 2 {
+		t.Errorf("copies: got %d, want 2", *copies)
 	}
 }

@@ -47,6 +47,10 @@ type Environment struct {
 
 	testImageRef string
 	assetsDir    string // host directory materialized by internal/assets, mounted at /kong
+
+	// revisionLabelFn reads org.opencontainers.image.revision from an image.
+	// Defaults to imageRevisionLabel; overridable in tests to avoid Docker calls.
+	revisionLabelFn func(ctx context.Context, cli *dockerclient.Client, ref string) (string, error)
 }
 
 const defaultKongPrefix = "/kong/servroot"
@@ -66,14 +70,15 @@ func NewEnvironment(
 		timeout = 120 * time.Second
 	}
 	return &Environment{
-		cli:         cli,
-		ns:          ns,
-		kv:          kv,
-		cfg:         cfg,
-		uid:         ResolveUID(&cfg.Runtime),
-		timeout:     timeout,
-		versionsDir: versionsDir,
-		project:     projectPath,
+		cli:             cli,
+		ns:              ns,
+		kv:              kv,
+		cfg:             cfg,
+		uid:             ResolveUID(&cfg.Runtime),
+		timeout:         timeout,
+		versionsDir:     versionsDir,
+		project:         projectPath,
+		revisionLabelFn: imageRevisionLabel,
 	}, nil
 }
 
