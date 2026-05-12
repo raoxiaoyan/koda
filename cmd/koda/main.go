@@ -26,16 +26,14 @@ import (
 // ── Global flags ────────────────────────────────────────────────────────────
 
 var (
-	flagKongVersion  string
-	flagKongImage    string
-	flagEdition      string
-	flagProject      string
-	flagVerbose      bool
-	flagNoColor      bool
-	flagAssets       string // shortcut: <source>[@<ref>]
-	flagAssetsSource string
-	flagAssetsRef    string
-	flagAssetsPath   string
+	flagKongVersion string
+	flagKongImage   string
+	flagEdition     string
+	flagProject     string
+	flagVerbose     bool
+	flagNoColor     bool
+	flagAssets      string // shortcut: <source>[@<ref>]
+	flagAssetsPath  string
 )
 
 func main() {
@@ -59,9 +57,7 @@ concurrent matrix testing, and a first-class developer experience.`,
 	root.PersistentFlags().StringVarP(&flagProject, "project", "C", "", "Plugin project directory (default: $KODA_PROJECT or CWD)")
 	root.PersistentFlags().BoolVarP(&flagVerbose, "verbose", "v", false, "Verbose output (charmbracelet/log debug level)")
 	root.PersistentFlags().BoolVar(&flagNoColor, "no-color", false, "Disable ANSI colour output")
-	root.PersistentFlags().StringVar(&flagAssets, "assets", "", "Where to materialize /kong spec assets, in shortcut form: <source>[@<ref>] (e.g. pongo, pongo@master, local@release/3.9.1.x). Mutually exclusive with --assets-source.")
-	root.PersistentFlags().StringVar(&flagAssetsSource, "assets-source", "", "Long form of --assets: registry | pongo | local. Cannot be combined with --assets.")
-	root.PersistentFlags().StringVar(&flagAssetsRef, "assets-ref", "", "Ref (branch/tag/commit) for pongo / local sources. Cannot be combined with --assets <source>@<ref>.")
+	root.PersistentFlags().StringVar(&flagAssets, "assets", "", "Where to materialize /kong spec assets, in shortcut form: <source>[@<ref>] (e.g. pongo, pongo@master, local@release/3.9.1.x).")
 	root.PersistentFlags().StringVar(&flagAssetsPath, "assets-path", "", "Local Kong checkout path for the local source")
 
 	root.AddCommand(
@@ -84,32 +80,17 @@ concurrent matrix testing, and a first-class developer experience.`,
 	}
 }
 
-// resolveAssetsFlagInputs reconciles the --assets shortcut with the long-form
-// --assets-source / --assets-ref flags. It returns the values that should be
-// merged into cfg.Assets (path is independent and applied directly by the
-// caller). The two surfaces are mutually exclusive:
-//
-//   - --assets and --assets-source cannot both be set
-//   - --assets <source>@<ref> and --assets-ref cannot both be set
-//
-// An empty shortcut leaves the long-form flags alone so users can still drive
-// koda the old way.
-func resolveAssetsFlagInputs(shortcut, longSource, longRef string) (string, string, error) {
+// resolveAssetsFlagInputs parses the --assets shortcut and returns the source
+// and ref values that should be merged into cfg.Assets. assets.path remains a
+// separate flag because filesystem paths contain characters (@, :, spaces)
+// that would make a packed locator fragile.
+func resolveAssetsFlagInputs(shortcut string) (string, string, error) {
 	if strings.TrimSpace(shortcut) == "" {
-		return longSource, longRef, nil
-	}
-	if strings.TrimSpace(longSource) != "" {
-		return "", "", fmt.Errorf("--assets and --assets-source are mutually exclusive; pick one")
+		return "", "", nil
 	}
 	source, ref, err := config.ParseAssetsShortcut(shortcut)
 	if err != nil {
 		return "", "", err
-	}
-	if ref != "" && strings.TrimSpace(longRef) != "" {
-		return "", "", fmt.Errorf("--assets %q already pins ref %q; do not also pass --assets-ref", shortcut, ref)
-	}
-	if ref == "" {
-		ref = longRef
 	}
 	return source, ref, nil
 }
@@ -173,11 +154,12 @@ func setup() (*env, error) {
 	}
 
 	config.ApplyFlags(cfg, flagKongVersion, flagEdition, flagKongImage, 0)
-	assetsSource, assetsRef, err := resolveAssetsFlagInputs(flagAssets, flagAssetsSource, flagAssetsRef)
-	if err != nil {
+	if _, _, err := resolveAssetsFlagInputs(flagAssets); err != nil {
 		return nil, err
 	}
-	config.ApplyAssetsFlags(cfg, assetsSource, assetsRef, flagAssetsPath)
+	if err := config.ApplyAssetsFlags(cfg, flagAssets, flagAssetsPath); err != nil {
+		return nil, err
+	}
 	if err := config.ValidateAssetsSource(cfg.Assets.Source); err != nil {
 		return nil, err
 	}
@@ -1042,10 +1024,8 @@ gateway:
 # dev / dev-ee aliases). See README "Spec assets and cache" for the full
 # priority list, and docs/design/assets-simplification.md for the local
 # behaviour matrix.
-# assets:
-#   source: "pongo"        # registry | pongo | local
-#   ref: "master"          # git ref for pongo or local snapshot/remote modes
-#   # path: "../kong"      # local Kong checkout path (local source only)
+# assets: "pongo@master"   # registry | pongo[@ref] | local[@ref]
+# assets_path: "../kong"   # local Kong checkout path (local source only)
 
 services:
   postgres: true

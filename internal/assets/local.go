@@ -142,7 +142,7 @@ func (p *LocalProvider) Materialize(ctx context.Context) (string, error) {
 
 func (p *LocalProvider) materializeSnapshot(ctx context.Context) (string, error) {
 	if p.ref == "" || p.path == "" {
-		return "", fmt.Errorf("snapshot mode requires both assets.ref and assets.path")
+		return "", fmt.Errorf("snapshot mode requires both a pinned local ref (assets: local@<ref>) and assets_path")
 	}
 	d := p.Describe()
 	if p.cache.Has(d) {
@@ -176,10 +176,10 @@ func (p *LocalProvider) materializeSnapshot(ctx context.Context) (string, error)
 
 func (p *LocalProvider) materializeRemote(ctx context.Context) (string, error) {
 	if p.ref == "" {
-		return "", fmt.Errorf("remote mode requires assets.ref")
+		return "", fmt.Errorf("remote mode requires a pinned local ref (assets: local@<ref>)")
 	}
 	if p.edition == EditionEnterprise {
-		return "", fmt.Errorf("kong-ee assets require a local checkout (set assets.path or KODA_KONG_EE_SOURCE_DIR)")
+		return "", fmt.Errorf("kong-ee assets require a local checkout (set assets_path or KODA_KONG_EE_SOURCE_DIR)")
 	}
 
 	d := p.Describe()
@@ -224,19 +224,19 @@ func (p *LocalProvider) materializeRemote(ctx context.Context) (string, error) {
 // the Docker assets volume is resynced before the next test run.
 func (p *LocalProvider) materializeLive() (string, error) {
 	if p.path == "" {
-		return "", fmt.Errorf("live mode requires assets.path")
+		return "", fmt.Errorf("live mode requires assets_path")
 	}
 	info, err := os.Stat(p.path)
 	if err != nil {
-		return "", fmt.Errorf("assets.path %q: %w", p.path, err)
+		return "", fmt.Errorf("assets_path %q: %w", p.path, err)
 	}
 	if !info.IsDir() {
-		return "", fmt.Errorf("assets.path %q is not a directory", p.path)
+		return "", fmt.Errorf("assets_path %q is not a directory", p.path)
 	}
 	// Pre-flight: refuse paths that obviously aren't a Kong checkout so users
 	// don't silently mount a random tree.
 	if _, err := os.Stat(filepath.Join(p.path, "spec")); err != nil {
-		return "", fmt.Errorf("assets.path %q does not look like a Kong source tree (missing spec/)", p.path)
+		return "", fmt.Errorf("assets_path %q does not look like a Kong source tree (missing spec/)", p.path)
 	}
 
 	hash, err := p.liveTreeHash(p.path, p.selector)

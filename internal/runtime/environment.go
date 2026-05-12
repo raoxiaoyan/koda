@@ -1171,7 +1171,7 @@ func (e *Environment) baseImage() string {
 
 // ResolveTestImage returns the local tag for the test image derived from the
 // effective Kong base image. The test image is spec-agnostic — spec assets are
-// bind-mounted at runtime, so a single tag covers every assets.source choice.
+// bind-mounted at runtime, so a single tag covers every assets.use choice.
 func (e *Environment) ResolveTestImage() string {
 	if e.testImageRef == "" {
 		e.testImageRef = builder.TestImageTag(e.cfg.Gateway.Edition, e.kv.Version)

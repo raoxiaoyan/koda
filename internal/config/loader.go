@@ -67,13 +67,16 @@ func Load(projectRoot string) (*ProjectConfig, LoadMetadata, error) {
 	meta.GatewayLicensePathSet = v.IsSet("gateway.license_path")
 	meta.GatewayLicenseDataSet = v.IsSet("gateway.license_data")
 
-	if err := v.Unmarshal(cfg); err != nil {
-		return nil, meta, fmt.Errorf("parsing koda.yaml: %w", err)
-	}
-
 	raw, err := loadRawConfig(meta.ConfigFilePath)
 	if err != nil {
 		return nil, meta, err
+	}
+	if err := validateRawAssetsConfig(raw); err != nil {
+		return nil, meta, err
+	}
+
+	if err := v.Unmarshal(cfg); err != nil {
+		return nil, meta, fmt.Errorf("parsing koda.yaml: %w", err)
 	}
 
 	customCompose, err := normalizeCustomServices(raw["services"])
@@ -81,8 +84,48 @@ func Load(projectRoot string) (*ProjectConfig, LoadMetadata, error) {
 		return nil, meta, fmt.Errorf("parsing services: %w", err)
 	}
 	cfg.Services.CustomCompose = customCompose
+	if err := normalizeAssetsConfig(cfg, raw); err != nil {
+		return nil, meta, err
+	}
 
 	return cfg, meta, nil
+}
+
+func validateRawAssetsConfig(raw map[string]any) error {
+	switch raw["assets"].(type) {
+	case nil, string:
+		return nil
+	case map[string]any:
+		return fmt.Errorf("parsing assets: koda.yaml now uses top-level assets: <source>[@<ref>] and assets_path: <path>; nested assets.* keys are no longer supported")
+	default:
+		return fmt.Errorf("parsing assets: assets must be a string like pongo, pongo@master, local, or local@<ref>")
+	}
+}
+
+func normalizeAssetsConfig(cfg *ProjectConfig, raw map[string]any) error {
+	if cfg == nil {
+		return nil
+	}
+
+	switch rawAssets := raw["assets"].(type) {
+	case nil:
+	case string:
+		cfg.AssetsShortcut = strings.TrimSpace(rawAssets)
+	case map[string]any:
+		return fmt.Errorf("parsing assets: koda.yaml now uses top-level assets: <source>[@<ref>] and assets_path: <path>; nested assets.* keys are no longer supported")
+	default:
+		return fmt.Errorf("parsing assets: assets must be a string like pongo, pongo@master, local, or local@<ref>")
+	}
+
+	source, ref, err := ParseAssetsShortcut(cfg.AssetsShortcut)
+	if err != nil {
+		return fmt.Errorf("parsing assets: %w", err)
+	}
+	cfg.Assets.Use = FormatAssetsShortcut(source, ref)
+	cfg.Assets.Source = source
+	cfg.Assets.Ref = ref
+	cfg.Assets.Path = strings.TrimSpace(cfg.AssetsPath)
+	return nil
 }
 
 func loadRawConfig(configPath string) (map[string]any, error) {
@@ -188,19 +231,23 @@ func ApplyFlags(cfg *ProjectConfig, version, edition, image string, uid int) {
 	}
 }
 
-// ApplyAssetsFlags overlays explicit --assets-* CLI flag values onto cfg.Assets.
-// Empty arguments leave the existing config value untouched so koda.yaml
-// remains the lower-priority default.
-func ApplyAssetsFlags(cfg *ProjectConfig, source, ref, path string) {
-	if source != "" {
+// ApplyAssetsFlags overlays explicit --assets / --assets-path CLI values onto
+// cfg.Assets. Empty arguments leave the existing config value untouched so
+// koda.yaml remains the lower-priority default.
+func ApplyAssetsFlags(cfg *ProjectConfig, use, path string) error {
+	if use != "" {
+		source, ref, err := ParseAssetsShortcut(use)
+		if err != nil {
+			return err
+		}
+		cfg.Assets.Use = FormatAssetsShortcut(source, ref)
 		cfg.Assets.Source = source
-	}
-	if ref != "" {
 		cfg.Assets.Ref = ref
 	}
 	if path != "" {
 		cfg.Assets.Path = path
 	}
+	return nil
 }
 
 // validAssetsSources is the closed set of public assets source values. It is
@@ -260,6 +307,20 @@ func ParseAssetsShortcut(value string) (string, string, error) {
 		return "", "", err
 	}
 	return source, ref, nil
+}
+
+// FormatAssetsShortcut renders the canonical <source>[@<ref>] form used by
+// assets.use and the --assets CLI flag.
+func FormatAssetsShortcut(source, ref string) string {
+	source = strings.ToLower(strings.TrimSpace(source))
+	ref = strings.TrimSpace(ref)
+	if source == "" {
+		return ""
+	}
+	if ref == "" {
+		return source
+	}
+	return source + "@" + ref
 }
 
 // LuaPlugins returns only the Lua-type plugins.

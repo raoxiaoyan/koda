@@ -16,8 +16,8 @@ import (
 )
 
 // developmentRevisionLabel is the OCI label on Kong development images carrying
-// the source commit. koda uses it to auto-pin assets.ref for dev / dev-ee
-// when the user has not set one explicitly.
+// the source commit. koda uses it to auto-pin the ref portion of koda.yaml
+// assets for dev / dev-ee when the user has not set one explicitly.
 const developmentRevisionLabel = "org.opencontainers.image.revision"
 
 // resolution captures the decisions detectAssetsSource has made for one
@@ -35,13 +35,14 @@ type resolution struct {
 //
 // Resolution priority (highest first):
 //
-//  1. cfg.Assets.Source set explicitly (via --assets / --assets-source flag or
-//     koda.yaml assets.source) → use it verbatim; for local, pick the mode
+//  1. cfg.Assets.Source set explicitly (via --assets or koda.yaml assets)
+//     → use it verbatim; for local, pick the mode
 //     from the (path-set, ref-set) matrix.
 //  2. dev / dev-ee aliases → local with ref auto-pinned from the base image's
 //     org.opencontainers.image.revision label (snapshot mode).
 //  3. Auto-detected sibling local checkout (KODA_KONG[_EE]_SOURCE_DIR or
-//     `<project>/../{kong,kong-ee}/.git`) when assets.ref is set → local in
+//     `<project>/../{kong,kong-ee}/.git`) when a normalized ref is already
+//     present on cfg.Assets → local in
 //     snapshot mode against that path.
 //  4. pongo at DefaultPongoRef — the everyday default for released versions.
 //
@@ -75,7 +76,7 @@ func (e *Environment) resolveAssetsProvider(ctx context.Context, cache *assets.C
 	case assets.SourceLocal:
 		return e.buildLocalProvider(ctx, cache, res.mode, repoPath)
 	}
-	return nil, fmt.Errorf("unknown assets.source %q (want one of: %s)", cfg.Source, sourceList())
+	return nil, fmt.Errorf("unknown assets source %q (want one of: %s)", cfg.Source, sourceList())
 }
 
 // formatModeSuffix renders ":<mode>" for local sources so the log line is
@@ -108,10 +109,10 @@ func (e *Environment) detectAssetsSource(explicit string) resolution {
 			mode, autoPath, reason := e.pickLocalMode(pathSet, refSet)
 			return resolution{source: assets.SourceLocal, mode: mode, autoPath: autoPath, reason: reason}
 		}
-		return resolution{source: src, reason: "explicit, via --assets / koda.yaml"}
+		return resolution{source: src, reason: "explicit, via --assets / koda.yaml assets"}
 	}
 
-	// dev / dev-ee aliases imply source: local. The runtime auto-pins ref
+	// dev / dev-ee aliases imply local assets. The runtime auto-pins the ref
 	// from the base image's revision label later, so we report snapshot mode
 	// here even though we haven't read the label yet.
 	switch {
@@ -214,7 +215,7 @@ func (e *Environment) buildLocalProvider(ctx context.Context, cache *assets.Cach
 	cfg := e.cfg.Assets
 	ref := strings.TrimSpace(cfg.Ref)
 
-	// Auto-pin ref from the dev image's revision label when the user hasn't
+	// Auto-pin the ref portion from the dev image's revision label when the user hasn't
 	// set one explicitly. This keeps spec helpers in lock-step with the
 	// binary that ships in the base image.
 	// Skip when mode is already live: the caller explicitly chose an unpinned
@@ -222,7 +223,7 @@ func (e *Environment) buildLocalProvider(ctx context.Context, cache *assets.Cach
 	if ref == "" && e.kv.IsDevelopmentAlias() && mode != assets.ModeLive {
 		rev, err := e.revisionLabelFn(ctx, e.cli, e.baseImage())
 		if err != nil {
-			return nil, fmt.Errorf("auto-resolving assets.ref from %s: %w", e.baseImage(), err)
+			return nil, fmt.Errorf("auto-resolving assets ref from %s: %w", e.baseImage(), err)
 		}
 		ref = rev
 		mode = assets.ModeSnapshot
@@ -231,20 +232,20 @@ func (e *Environment) buildLocalProvider(ctx context.Context, cache *assets.Cach
 	switch mode {
 	case assets.ModeSnapshot:
 		if ref == "" {
-			return nil, fmt.Errorf("assets.source local in snapshot mode requires assets.ref")
+			return nil, fmt.Errorf("local snapshot mode requires a pinned ref in koda.yaml assets or --assets")
 		}
 		if repoPath == "" {
-			return nil, fmt.Errorf("assets.source local in snapshot mode requires assets.path " +
+			return nil, fmt.Errorf("local snapshot mode requires assets_path " +
 				"(set --assets-path or KODA_KONG[_EE]_SOURCE_DIR)")
 		}
 	case assets.ModeLive:
 		if repoPath == "" {
-			return nil, fmt.Errorf("assets.source local in live mode requires assets.path " +
+			return nil, fmt.Errorf("local live mode requires assets_path " +
 				"(set --assets-path or KODA_KONG[_EE]_SOURCE_DIR)")
 		}
 	case assets.ModeRemote:
 		if ref == "" {
-			return nil, fmt.Errorf("assets.source local in remote mode requires assets.ref")
+			return nil, fmt.Errorf("local remote mode requires a pinned ref in koda.yaml assets or --assets")
 		}
 		if currentEdition(e) == assets.EditionEnterprise {
 			return nil, fmt.Errorf("kong-ee assets require a local checkout " +

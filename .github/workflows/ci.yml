@@ -88,23 +88,12 @@ jobs:
       - name: "Smoke up (with --assets shortcut: pongo@master)"
         run: ./bin/koda up -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0 --assets pongo@master
 
-      - name: Reject --assets + --assets-source mutex violation
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ./bin/koda up -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0 \
-              --assets pongo --assets-source pongo 2>/tmp/assets-mutex.txt; then
-            echo "expected non-zero exit when --assets and --assets-source are both set" >&2
-            exit 1
-          fi
-          grep -q 'mutually exclusive' /tmp/assets-mutex.txt
-
       - name: Reject retired source name 'dir'
         shell: bash
         run: |
           set -euo pipefail
           if ./bin/koda up -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0 \
-              --assets-source dir --assets-path "$PWD/fixtures/cli-smoke-plugin" 2>/tmp/assets-legacy.txt; then
+              --assets dir --assets-path "$PWD/fixtures/cli-smoke-plugin" 2>/tmp/assets-legacy.txt; then
             echo "expected non-zero exit for retired source 'dir'" >&2
             exit 1
           fi
