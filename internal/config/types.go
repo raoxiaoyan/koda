@@ -16,8 +16,17 @@ type ProjectConfig struct {
 	// Priority: env KODA_VERSIONS_DIR > koda.yaml > auto-detect > embedded
 	KodaVersionsDir string `yaml:"koda_versions_dir" mapstructure:"koda_versions_dir"`
 
+	// AssetsShortcut is the public koda.yaml surface matching the --assets flag:
+	// <source>[@<ref>]. It is normalized into the internal Assets field after
+	// loading.
+	AssetsShortcut string `yaml:"assets" mapstructure:"assets"`
+
+	// AssetsPath is the public koda.yaml surface matching --assets-path. It is
+	// normalized into Assets.Path after loading.
+	AssetsPath string `yaml:"assets_path" mapstructure:"assets_path"`
+
 	Gateway       GatewayConfig       `yaml:"gateway"       mapstructure:"gateway"`
-	Assets        AssetsConfig        `yaml:"assets"        mapstructure:"assets"`
+	Assets        AssetsConfig        `yaml:"-"             mapstructure:"-"`
 	Compatibility CompatibilityConfig `yaml:"compatibility" mapstructure:"compatibility"`
 	Matrix        MatrixConfig        `yaml:"matrix"        mapstructure:"matrix"`
 	Plugins       []PluginConfig      `yaml:"plugins"       mapstructure:"plugins"`
@@ -31,27 +40,31 @@ type ProjectConfig struct {
 // AssetsConfig declares how to materialize the Kong /kong test-asset tree
 // (helpers, fixtures, bin/busted) that koda mounts at runtime.
 //
-// Sources:
+// Use values:
 //
-//	pongo    — download kong-pongo's kong-versions/<v>/kong/ at `ref` (default for released Kong versions)
-//	registry — extract /kong from kong/kong-test-assets:<kong_version>
-//	local    — a Kong source checkout. Behaviour depends on which of `ref` and
-//	           `path` are set; see the table in docs/design/assets-simplification.md:
-//	             path + ref → snapshot (`git archive` at ref)
-//	             path only  → live      (re-sync the worktree on every run)
-//	             ref only   → remote    (OSS only: codeload pull; kong-ee errors)
-//	             neither    → auto      (auto-detect a sibling checkout per edition)
+//	pongo           — download kong-pongo's kong-versions/<v>/kong/ tree
+//	pongo@<ref>     — same, pinned to an explicit pongo branch / tag / commit
+//	registry        — extract /kong from kong/kong-test-assets:<kong_version>
+//	local           — a Kong source checkout in auto mode (see path/ref matrix)
+//	local@<ref>     — local snapshot/remote modes depending on whether path is set
+//
+// assets_path stays separate because filesystem paths contain characters that
+// would make a packed locator ambiguous.
 type AssetsConfig struct {
-	// Source is one of: registry, pongo, local. Empty resolves to "pongo" for
-	// released versions and to "local" for the dev / dev-ee aliases — see
+	// Use is the normalized shortcut form parsed from top-level koda.yaml
+	// `assets` or the --assets flag. Empty resolves to "pongo" for released
+	// versions and to "local" for dev / dev-ee aliases — see
 	// runtime.Environment.detectAssetsSource for the full priority list.
-	Source string `yaml:"source" mapstructure:"source"`
+	Use string `yaml:"use" mapstructure:"use"`
 
-	// Ref pins the upstream reference for pongo / local sources. For pongo it
+	// Source is the normalized source parsed from Use.
+	Source string `yaml:"-" mapstructure:"-"`
+
+	// Ref is the normalized ref parsed from Use. For pongo it
 	// is a kong-pongo branch / tag / commit; for local it is a git ref
 	// understood by `git archive` (or a github ref for the OSS codeload
 	// fallback).
-	Ref string `yaml:"ref" mapstructure:"ref"`
+	Ref string `yaml:"-" mapstructure:"-"`
 
 	// Path points at a local Kong checkout. Ignored for registry / pongo.
 	// For local, the edition (oss / enterprise) is taken from gateway.edition;

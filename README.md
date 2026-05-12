@@ -143,9 +143,7 @@ Global flags:
   --kong-image         custom Kong base image
   --edition            oss or enterprise
   --assets             shortcut: <source>[@<ref>] (e.g. pongo, pongo@master,
-                       local@release/3.9.1.x); mutually exclusive with --assets-source
-  --assets-source      long form: registry | pongo | local
-  --assets-ref         ref (branch/tag/commit) for pongo / local sources
+                       local@release/3.9.1.x)
   --assets-path        local Kong checkout path for the local source
   -v, --verbose        debug logging
   --no-color           disable ANSI colour output
@@ -283,9 +281,9 @@ Image handling:
 
 - released image: Koda probes the image to discover the effective Kong version and uses the auto-detected asset source (see [Spec assets and cache](#spec-assets-and-cache)) — `pongo` by default, or `kong/kong-test-assets:<version>` when `--assets registry` is set
 - `dev` and `dev-ee`: Koda reads `org.opencontainers.image.revision` and auto-pins a matching git ref for the local Kong / kong-ee checkout
-- `dev-ee`: requires a local `kong-ee` checkout via `assets.path` or `KODA_KONG_EE_SOURCE_DIR`
+- `dev-ee`: requires a local `kong-ee` checkout via `assets_path` or `KODA_KONG_EE_SOURCE_DIR`
 
-To switch the spec-asset source explicitly, set `assets.source` in `koda.yaml` or pass `--assets` / `--assets-source` on the CLI — see [Spec assets and cache](#spec-assets-and-cache).
+To switch the spec-asset source explicitly, set `assets` in `koda.yaml` or pass `--assets` on the CLI — see [Spec assets and cache](#spec-assets-and-cache).
 
 ## Test dependencies and custom services
 
@@ -323,70 +321,59 @@ Use `${KODA_PROJECT}` for host-side paths inside `volumes`; plain relative paths
 
 The Kong spec tree (`helpers`, `fixtures`, `bin/busted`) is not baked into the test image. Koda materializes it into a host-side cache at runtime, syncs that cache into a Docker-managed assets volume, and mounts that volume at `/kong` inside containers. This keeps the test image small, makes it easy to swap which spec sources you test against, and lets you edit a local Kong checkout and rerun tests without rebuilding.
 
-Sources (set `assets.source` in `koda.yaml` or pass `--assets` / `--assets-source`):
+Sources (set `assets` in `koda.yaml` or pass `--assets`):
 
 | Source | Description | Required fields |
 |------|------|------|
-| `pongo` (default for released versions) | Download `kong-pongo` at a given ref and use its bundled `kong-versions/<v>/kong/` tree | `ref` (optional, defaults to `master`) |
+| `pongo` (default for released versions) | Download `kong-pongo` at a given ref and use its bundled `kong-versions/<v>/kong/` tree | `assets: pongo` or `assets: pongo@<ref>` |
 | `registry` | Pull `kong/kong-test-assets:<version>` from a Docker registry and extract `/kong` | — |
-| `local` | A Kong source checkout. The mode is picked from whether `ref` / `path` are set; see the table below | varies by mode |
+| `local` | A Kong source checkout. The mode is picked from whether `assets` carries a ref and whether `assets_path` is set; see the table below | varies by mode |
 
-`local` has four sub-modes, picked from the (`path`, `ref`) matrix:
+`local` has four sub-modes, picked from the (`assets`, `assets_path`) matrix:
 
-| `path` | `ref` | Mode | What koda does |
+| `assets` | `assets_path` | Mode | What koda does |
 |---|---|---|---|
-| set | set | `snapshot` | `git archive <ref>` from the checkout, frozen content |
-| set | — | `live` | Re-evaluate the worktree on every `koda run`, apply the selector, and refresh the assets volume when the selected tree changes |
-| — | set | `remote` | OSS only — pull `codeload.github.com/Kong/kong/tar.gz/<ref>`. Enterprise (`kong-ee`) errors fast because codeload requires auth |
-| — | — | `auto` | Probe `KODA_KONG[_EE]_SOURCE_DIR` / `<project>/../{kong,kong-ee}/.git` by edition, then fall through to `live` |
+| `local@<ref>` | set | `snapshot` | `git archive <ref>` from the checkout, frozen content |
+| `local` | set | `live` | Re-evaluate the worktree on every `koda run`, apply the selector, and refresh the assets volume when the selected tree changes |
+| `local@<ref>` | — | `remote` | OSS only — pull `codeload.github.com/Kong/kong/tar.gz/<ref>`. Enterprise (`kong-ee`) errors fast because codeload requires auth |
+| `local` | — | `auto` | Probe `KODA_KONG[_EE]_SOURCE_DIR` / `<project>/../{kong,kong-ee}/.git` by edition, then fall through to `live` |
 
-**Auto-detection priority** when `assets.source` is unset and no `--assets` / `--assets-source` flag is given (highest first):
+**Auto-detection priority** when `assets` is unset and no `--assets` flag is given (highest first):
 
 1. `gateway.version: dev` → `local` snapshot, ref auto-pinned to the dev image's `org.opencontainers.image.revision` label. Path comes from `KODA_KONG_SOURCE_DIR` or `<project>/../kong`.
 2. `gateway.version: dev-ee` → `local` snapshot, same auto-pin. Path comes from `KODA_KONG_EE_SOURCE_DIR` or `<project>/../kong-ee`.
-3. A sibling Kong checkout (env var or `<project>/../{kong,kong-ee}`) when `assets.ref` is set → `local` snapshot against that checkout.
-4. Otherwise → `pongo` at `master`.
+3. Otherwise → `pongo` at `master`.
 
 `registry` is supported but is never the silent default — set it explicitly when you want to pin to a pre-built `kong/kong-test-assets:<version>` image. The selected source/mode is logged at the start of every `koda build` / `koda run` so you can verify which path koda picked.
 
 Example: pin spec assets to the kong-pongo `master` branch.
 
 ```yaml
-assets:
-  source: pongo
-  ref: master
+assets: "pongo@master"
 ```
 
 Example: develop spec changes against a local Kong checkout with live edits.
 
 ```yaml
-assets:
-  source: local
-  path: ../kong            # ref left unset → live mode
+assets: "local"
+assets_path: ../kong       # assets left unpinned → live mode
 ```
 
 Example: kong-ee CI testing the exact commit under build.
 
 ```yaml
-assets:
-  source: local
-  ref: a1b2c3d4e5f6         # together with path → snapshot mode
-  path: /home/runner/work/kong-ee/kong-ee
+assets: "local@a1b2c3d4e5f6" # together with assets_path → snapshot mode
+assets_path: /home/runner/work/kong-ee/kong-ee
 ```
 
 CLI overrides take precedence over `koda.yaml`:
 
 ```bash
-# Shortcut form
 koda run --assets pongo@master
 koda run --assets local@release/3.9.1.x --assets-path ../kong-ee
-
-# Long form (still supported; mutually exclusive with --assets)
-koda run --assets-source pongo --assets-ref master
-koda run --assets-source local --assets-path ../kong
 ```
 
-When `gateway.version` is `dev` or `dev-ee` and `assets.source` is not set, Koda picks `local` automatically and auto-pins `assets.ref` to the dev image's `org.opencontainers.image.revision` label, so the spec tree always matches the binary in the base image. For released versions, Koda promotes a sibling `kong-ee` / `kong` checkout to `local` (snapshot) when `assets.ref` is set and falls back to `pongo` otherwise — see the auto-detection priority above.
+When `gateway.version` is `dev` or `dev-ee` and `assets` is not set, Koda picks `local` automatically and auto-pins the ref portion to the dev image's `org.opencontainers.image.revision` label, so the spec tree always matches the binary in the base image. For released versions, Koda falls back to `pongo` unless you choose another source explicitly — see the auto-detection priority above.
 
 ### Cache management
 
@@ -557,10 +544,8 @@ gateway:
   version: "3.9.x"         # OSS: 3-part; Enterprise: 4-part; also dev/dev-ee
   edition: "oss"           # optional when version already implies the edition
 
-assets:
-  source: "pongo"          # pongo (default) | registry | local
-  # ref: "master"          # git ref for pongo / local (snapshot or remote mode)
-  # path: "../kong"        # local Kong checkout path (local source only)
+assets: "pongo@master"    # pongo (default) | registry | local[@ref]
+# assets_path: "../kong"  # local Kong checkout path (local source only)
 
 compatibility:
   min_version: "2.8.0"     # used by koda test run --matrix

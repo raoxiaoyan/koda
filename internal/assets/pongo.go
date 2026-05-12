@@ -12,7 +12,7 @@ import (
 // DefaultPongoRef is the upstream branch koda materializes from when the user
 // does not pin a ref explicitly. It is intentionally a moving target so the
 // out-of-the-box experience picks up upstream fixes; users who need
-// reproducibility should pin via koda.yaml assets.ref.
+// reproducibility should pin via koda.yaml assets.
 const DefaultPongoRef = "master"
 
 // PongoProvider materializes assets from the upstream kong-pongo repository.

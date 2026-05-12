@@ -46,15 +46,15 @@ CLI flag  >  环境变量(适用时)  >  koda.yaml  >  内置默认 / 自动探�
 
 ### Assets 轴的默认行为
 
-| `koda.yaml` 里 `assets.source` | `gateway.version` | 实际 source | 实际 ref | 实际 path |
+| `koda.yaml` 里 `assets` | `gateway.version` | 实际 source | 实际 ref | 实际 path |
 |---|---|---|---|---|
 | 未设 | 发布版本(如 `3.9.1.0`) | `pongo` | `master` | — |
 | 未设 | `dev` 别名 | `local`(snapshot) | 镜像的 `org.opencontainers.image.revision` label | `KODA_KONG_SOURCE_DIR` → `../kong` |
 | 未设 | `dev-ee` 别名 | `local`(snapshot) | 镜像的 `org.opencontainers.image.revision` label | `KODA_KONG_EE_SOURCE_DIR` → `../kong-ee` |
-| `local`（显式） | 任意 | `local`,模式按上面的 ref/path 矩阵 | (按矩阵) | (按矩阵) |
-| `registry` / `pongo`（显式） | 任意 | 按声明 | 按声明 | n/a |
+| `local` / `local@<ref>`（显式） | 任意 | `local`,模式按上面的 use/path 矩阵 | (按矩阵) | (按矩阵) |
+| `registry` / `pongo` / `pongo@<ref>`（显式） | 任意 | 按声明 | 按声明 | n/a |
 
-> sibling kong-ee 自动探测只有在 `source: local` 已经生效后才会启动(用户显式声明或 dev 别名隐含)。只写 `gateway.version: "3.9.1.0"` 的最简 `koda.yaml` 永远走 `pongo`,即便 `../kong-ee` 恰好存在——避免"我以为在跑 pongo,实际上 koda 默默捞了个 stale 的本地 clone"这种坑。
+> sibling kong-ee 自动探测只有在 `assets: local` 已经生效后才会启动(用户显式声明或 dev 别名隐含)。只写 `gateway.version: "3.9.1.0"` 的最简 `koda.yaml` 永远走 `pongo`,即便 `../kong-ee` 恰好存在——避免"我以为在跑 pongo,实际上 koda 默默捞了个 stale 的本地 clone"这种坑。
 
 ### Walk-through 1：最简 `koda.yaml`,Kong Enterprise 3.9.1.0
 
@@ -78,13 +78,12 @@ koda run
 4. `gateway.edition`:yaml 里没写、CLI 也没传 → 按 4 段版本号推断 → `enterprise`。
 5. `gateway.image`:未设 → 版本注册表解析为 `kong/kong-gateway:3.9.1.0`。
 6. 测试镜像 tag:`koda-b1-ee:3.9.1.0`。
-7. `assets.source`:没 flag、没 env、yaml 里没写、版本不是 dev 别名 → 默认 **`pongo`**。
-8. `assets.ref`:未设 → 默认 **`master`**。
-9. `assets.path`:`pongo` 不用。
+7. `assets`:没 flag、没 env、yaml 里没写、版本不是 dev 别名 → 默认 **`pongo@master`**。
+9. `assets_path`:`pongo` 不用。
 10. cache 落到 `~/.cache/koda/assets/3.9.1.0/pongo/master/kong/`。
 11. `koda build` 产出测试镜像;`koda run` 会把对应的 cache entry 同步进一个 Docker 管理的 assets volume,再把这个 volume 挂到 `/kong`。
 
-### Walk-through 2:显式声明 `source: local`,sibling 有 kong-ee checkout
+### Walk-through 2:显式声明 `assets: local`,sibling 有 kong-ee checkout
 
 **目录布局：**
 ```
@@ -99,8 +98,7 @@ koda run
 ```yaml
 gateway:
   version: "3.9.1.0"
-assets:
-  source: local
+assets: local
 ```
 
 **CLI：**
@@ -110,8 +108,8 @@ koda build
 
 **决策链：**
 1. ……(1–6 步同上;edition = `enterprise`)。
-2. `assets.source` = `local`(显式)。
-3. `assets.ref` 未设、`assets.path` 未设 → 进入 `local` 的 **auto** 模式。
+2. `assets` = `local`(显式)。
+3. ref 部分未设、`assets_path` 未设 → 进入 `local` 的 **auto** 模式。
 4. 探测 `KODA_KONG_EE_SOURCE_DIR`(未设) → 探测 sibling `../kong-ee/.git`(找到)。
 5. 解析得到 `~/code/kong-ee` 作为实际 path。
 6. 落入 **live** 模式:每次 `koda run` 时都会重新用 selector 评估 `~/code/kong-ee/`,当筛选后的树发生变化时刷新 Kong 容器挂载的 assets volume。不走 host bind-mount,因此 Colima 用户不受影响。
@@ -134,9 +132,9 @@ koda build
 **决策链：**
 1. `gateway.edition` = `enterprise`(由 `dev-ee` 隐含)。
 2. `gateway.image` 从版本注册表解析为 dev kong-ee 镜像。
-3. `assets.source`:`dev-ee` 别名把默认从 `pongo` 改成 **`local`**——dev 流程在 pongo / registry 上没意义。
-4. `assets.path`:探测 `KODA_KONG_EE_SOURCE_DIR` → sibling `../kong-ee/.git`。找不到则同 Walk-through 2 报错。
-5. `assets.ref`:未设 → koda 读 dev 镜像的 `org.opencontainers.image.revision` label,**自动 pin** 到那个 commit SHA。
+3. `assets`:`dev-ee` 别名把默认从 `pongo` 改成 **`local`**——dev 流程在 pongo / registry 上没意义。
+4. `assets_path`:探测 `KODA_KONG_EE_SOURCE_DIR` → sibling `../kong-ee/.git`。找不到则同 Walk-through 2 报错。
+5. ref 部分未设 → koda 读 dev 镜像的 `org.opencontainers.image.revision` label,**自动 pin** 到那个 commit SHA。
 6. `ref` 和 `path` 都解析完成 → 进入 **snapshot** 模式,跑那个 pin 住的 SHA。
 
 效果:spec assets 来自构建 kong-ee 时的精确 commit,helpers 和二进制保持锁步一致。
@@ -152,8 +150,7 @@ koda build
 gateway:
   version: "3.9.1.0"
   edition: enterprise
-assets:
-  source: registry
+assets: registry
 ```
 
 **CLI：**
@@ -260,9 +257,8 @@ $GITHUB_WORKSPACE = /home/runner/work/kong-ee/kong-ee/
 gateway:
   edition: enterprise
   version: "3.9.1.0"
-assets:
-  source: local
-  path: ../kong-ee                # 也可以省略,由 sibling auto-detect 找到
+assets: local
+assets_path: ../kong-ee           # 也可以省略,由 sibling auto-detect 找到
 ```
 
 **CLI：**
@@ -283,16 +279,14 @@ koda up --assets local
 
 ### 示例 3c — `local` remote(kong-ee 快速失败)
 
-**场景**：用户只传了 ref 就想驱动 Kong Enterprise 3.9.1.0,期望 koda 像 OSS 那样自动拉源码。
+**场景**：用户只传了 `local@<ref>` 就想驱动 Kong Enterprise 3.9.1.0,期望 koda 像 OSS 那样自动拉源码。
 
 **`koda.yaml`：**
 ```yaml
 gateway:
   edition: enterprise
   version: "3.9.1.0"
-assets:
-  source: local
-  ref: release/3.9.1.x
+assets: "local@release/3.9.1.x"
 ```
 
 **CLI：**
@@ -333,8 +327,7 @@ koda up --edition enterprise --kong-version 3.9.1.0 --assets local@release/3.9.1
 gateway:
   edition: enterprise
   version: "3.9.1.0"
-assets:
-  source: local
+assets: local
 ```
 
 **CLI：**
@@ -357,20 +350,18 @@ koda up
 
 主 flag：`--assets <source>[@<ref>]`
 
-| 长形式 | 语法糖 |
+| 示例 | 含义 |
 |---|---|
-| `--assets-source registry` | `--assets registry` |
-| `--assets-source pongo` | `--assets pongo` |
-| `--assets-source pongo --assets-ref master` | `--assets pongo@master` |
-| `--assets-source local` | `--assets local` |
-| `--assets-source local --assets-ref release/3.9.1.x` | `--assets local@release/3.9.1.x` |
-| `--assets-source local --assets-path ../kong-ee` | `--assets local --assets-path ../kong-ee` |
-| `--assets-source local --assets-ref X --assets-path Y` | `--assets local@X --assets-path Y` |
+| `--assets registry` | 拉取 `kong/kong-test-assets:<version>` |
+| `--assets pongo` | 使用默认 `master` ref 的 kong-pongo |
+| `--assets pongo@master` | 把 kong-pongo 锁到指定 ref |
+| `--assets local` | 使用 `local` source；具体模式取决于是否设置或自动探测到 `--assets-path` |
+| `--assets local@release/3.9.1.x` | 使用带 pin ref 的 `local` source |
+| `--assets local --assets-path ../kong-ee` | 显式 live 模式，指向本地 checkout |
+| `--assets local@X --assets-path Y` | 显式 snapshot 模式，使用 checkout `Y` 的 ref `X` |
 
 规则：
-- `--assets` 和 `--assets-source` 互斥(同时传则解析报错)。
 - `--assets-path` 永远是独立 flag——路径可能含 `@`、`:`(Windows 盘符)以及其他会让打包字符串变脆的字符。
-- `--assets-ref` 保留独立设置能力;同时传 `--assets foo@x` 和 `--assets-ref y` 报错。
 
 ## `koda.yaml` cheatsheet(Kong Enterprise 3.9.1.0)
 
@@ -383,14 +374,11 @@ gateway:
 
 # 2) 锁定 registry 镜像(离线 CI / blessed 构建)
 gateway: { version: "3.9.1.0", edition: enterprise }
-assets:
-  source: registry
+assets: registry
 
 # 3) pongo 锁定到某个 kong-pongo tag
 gateway: { version: "3.9.1.0", edition: enterprise }
-assets:
-  source: pongo
-  ref: 3.9.1.0
+assets: "pongo@3.9.1.0"
 
 # 4) local snapshot(CI 单 commit)
 #    注意:目前 koda.yaml 不会展开环境变量(见待定问题 §1)。
@@ -398,26 +386,22 @@ assets:
 #      koda up --assets local@$GITHUB_SHA --assets-path "$GITHUB_WORKSPACE"
 #    下面字面量只是示意结构,实际请替换成真实值,或干脆省略改用 CLI flag。
 gateway: { version: "3.9.1.0", edition: enterprise }
-assets:
-  source: local
-  ref: a1b2c3d4e5f6
-  path: /home/runner/work/kong-ee/kong-ee
+assets: "local@a1b2c3d4e5f6"
+assets_path: /home/runner/work/kong-ee/kong-ee
 
 # 5) local live(插件作者改 spec helpers)
 gateway: { version: "3.9.1.0", edition: enterprise }
-assets:
-  source: local
-  path: ../kong-ee   # 或省略,让 auto-detect 找到
+assets: local
+assets_path: ../kong-ee   # 或省略,让 auto-detect 找到
 
 # 6) local auto(sibling 布局)
 gateway: { version: "3.9.1.0", edition: enterprise }
-assets:
-  source: local
+assets: local
 ```
 
 ## 待定问题
 
-1. **`koda.yaml` 是否支持环境变量插值**——示例 3a 写了 `ref: ${SHA}`,但 loader 当前不做 env 展开。值得加吗?没有的话 CI 用户只能从命令行传 `--assets-ref`。
+1. **`koda.yaml` 是否支持环境变量插值**——示例 3a 更自然的写法会是 `assets: "local@${SHA}"`,但 loader 当前不做 env 展开。值得加吗?没有的话 CI 用户只能继续从命令行传 `--assets local@$GITHUB_SHA --assets-path ...`。
 2. **`local` auto 找不到 sibling 时：硬失败 vs 静默回退。** 两种选项：
     - **硬失败**,提示 `set --assets-path or KODA_KONG_EE_SOURCE_DIR`。可预期;避免"我以为在测本地 kong-ee,结果跑的是 pongo"的脚下踩坑。
     - **静默回退到 `pongo`**。对刚 checkout 出来的用户更友好,但掩盖了配置错误。

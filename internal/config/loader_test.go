@@ -90,10 +90,8 @@ func TestLoadParsesAssetsSection(t *testing.T) {
 	projectDir := t.TempDir()
 	configPath := filepath.Join(projectDir, "koda.yaml")
 	configText := `version: "2.0"
-assets:
-  source: pongo
-  ref: master
-  path: ./vendor/kong
+assets: "pongo@master"
+assets_path: ./vendor/kong
 `
 	if err := os.WriteFile(configPath, []byte(configText), 0o644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
@@ -103,14 +101,41 @@ assets:
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
+	if cfg.AssetsShortcut != "pongo@master" {
+		t.Errorf("assets = %q, want pongo@master", cfg.AssetsShortcut)
+	}
 	if cfg.Assets.Source != "pongo" {
-		t.Errorf("assets.source = %q, want pongo", cfg.Assets.Source)
+		t.Errorf("assets normalized source = %q, want pongo", cfg.Assets.Source)
 	}
 	if cfg.Assets.Ref != "master" {
-		t.Errorf("assets.ref = %q, want master", cfg.Assets.Ref)
+		t.Errorf("assets normalized ref = %q, want master", cfg.Assets.Ref)
+	}
+	if cfg.AssetsPath != "./vendor/kong" {
+		t.Errorf("assets_path = %q, want ./vendor/kong", cfg.AssetsPath)
 	}
 	if cfg.Assets.Path != "./vendor/kong" {
-		t.Errorf("assets.path = %q, want ./vendor/kong", cfg.Assets.Path)
+		t.Errorf("normalized assets path = %q, want ./vendor/kong", cfg.Assets.Path)
+	}
+}
+
+func TestLoadRejectsNestedAssetsMapping(t *testing.T) {
+	projectDir := t.TempDir()
+	configPath := filepath.Join(projectDir, "koda.yaml")
+	configText := `version: "2.0"
+assets:
+  use: pongo@master
+  path: ./vendor/kong
+`
+	if err := os.WriteFile(configPath, []byte(configText), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	_, _, err := Load(projectDir)
+	if err == nil {
+		t.Fatal("expected nested assets mapping to fail")
+	}
+	if !strings.Contains(err.Error(), "top-level assets: <source>[@<ref>] and assets_path") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
@@ -123,16 +148,24 @@ func TestLoadDefaultAssetsSourceIsEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
+	if cfg.AssetsShortcut != "" {
+		t.Errorf("expected default assets empty, got %q", cfg.AssetsShortcut)
+	}
 	if cfg.Assets.Source != "" {
 		t.Errorf("expected default source empty (resolver picks default), got %q", cfg.Assets.Source)
 	}
 }
 
 func TestApplyAssetsFlagsOverridesConfig(t *testing.T) {
-	cfg := &ProjectConfig{Assets: AssetsConfig{Source: "registry", Ref: "", Path: "./old"}}
+	cfg := &ProjectConfig{Assets: AssetsConfig{Use: "registry", Source: "registry", Path: "./old"}}
 
-	ApplyAssetsFlags(cfg, "pongo", "master", "./new")
+	if err := ApplyAssetsFlags(cfg, "pongo@master", "./new"); err != nil {
+		t.Fatalf("ApplyAssetsFlags: %v", err)
+	}
 
+	if cfg.Assets.Use != "pongo@master" {
+		t.Errorf("Use = %q, want pongo@master", cfg.Assets.Use)
+	}
 	if cfg.Assets.Source != "pongo" {
 		t.Errorf("Source = %q, want pongo", cfg.Assets.Source)
 	}
@@ -145,10 +178,15 @@ func TestApplyAssetsFlagsOverridesConfig(t *testing.T) {
 }
 
 func TestApplyAssetsFlagsPreservesUnsetFlags(t *testing.T) {
-	cfg := &ProjectConfig{Assets: AssetsConfig{Source: "registry", Ref: "abc123", Path: "./vendor"}}
+	cfg := &ProjectConfig{Assets: AssetsConfig{Use: "registry", Source: "registry", Ref: "abc123", Path: "./vendor"}}
 
-	ApplyAssetsFlags(cfg, "", "", "")
+	if err := ApplyAssetsFlags(cfg, "", ""); err != nil {
+		t.Fatalf("ApplyAssetsFlags: %v", err)
+	}
 
+	if cfg.Assets.Use != "registry" {
+		t.Errorf("Use mutated to %q", cfg.Assets.Use)
+	}
 	if cfg.Assets.Source != "registry" {
 		t.Errorf("Source mutated to %q", cfg.Assets.Source)
 	}
@@ -160,19 +198,31 @@ func TestApplyAssetsFlagsPreservesUnsetFlags(t *testing.T) {
 	}
 }
 
-func TestApplyAssetsFlagsAppliesPartialOverrides(t *testing.T) {
-	cfg := &ProjectConfig{Assets: AssetsConfig{Source: "registry", Ref: "old", Path: "./old"}}
+func TestApplyAssetsFlagsAppliesPathOnlyOverride(t *testing.T) {
+	cfg := &ProjectConfig{Assets: AssetsConfig{Use: "local@old", Source: "local", Ref: "old", Path: "./old"}}
 
-	ApplyAssetsFlags(cfg, "", "new-ref", "")
+	if err := ApplyAssetsFlags(cfg, "", "./new"); err != nil {
+		t.Fatalf("ApplyAssetsFlags: %v", err)
+	}
 
-	if cfg.Assets.Source != "registry" {
+	if cfg.Assets.Use != "local@old" {
+		t.Errorf("Use mutated to %q", cfg.Assets.Use)
+	}
+	if cfg.Assets.Source != "local" {
 		t.Errorf("Source mutated to %q", cfg.Assets.Source)
 	}
-	if cfg.Assets.Ref != "new-ref" {
-		t.Errorf("Ref = %q, want new-ref", cfg.Assets.Ref)
+	if cfg.Assets.Ref != "old" {
+		t.Errorf("Ref mutated to %q", cfg.Assets.Ref)
 	}
-	if cfg.Assets.Path != "./old" {
-		t.Errorf("Path mutated to %q", cfg.Assets.Path)
+	if cfg.Assets.Path != "./new" {
+		t.Errorf("Path = %q, want ./new", cfg.Assets.Path)
+	}
+}
+
+func TestApplyAssetsFlagsRejectsInvalidUse(t *testing.T) {
+	cfg := &ProjectConfig{}
+	if err := ApplyAssetsFlags(cfg, "dir", ""); err == nil {
+		t.Fatal("expected invalid assets.use to fail")
 	}
 }
 

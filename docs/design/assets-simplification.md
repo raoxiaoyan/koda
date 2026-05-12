@@ -46,15 +46,15 @@ CLI flag  >  env var (where applicable)  >  koda.yaml  >  built-in default / aut
 
 ### Defaults for the assets axis
 
-| `assets.source` in `koda.yaml` | `gateway.version` | Effective source | Effective ref | Effective path |
+| `assets` in `koda.yaml` | `gateway.version` | Effective source | Effective ref | Effective path |
 |---|---|---|---|---|
 | unset | released version (e.g. `3.9.1.0`) | `pongo` | `master` | — |
 | unset | `dev` alias | `local` (snapshot) | image's `org.opencontainers.image.revision` | `KODA_KONG_SOURCE_DIR` → `../kong` |
 | unset | `dev-ee` alias | `local` (snapshot) | image's `org.opencontainers.image.revision` | `KODA_KONG_EE_SOURCE_DIR` → `../kong-ee` |
-| `local` (declared) | any | `local`; mode picked by ref/path matrix above | (see matrix) | (see matrix) |
-| `registry` / `pongo` (declared) | any | as declared | as declared | n/a |
+| `local` / `local@<ref>` (declared) | any | `local`; mode picked by use/path matrix above | (see matrix) | (see matrix) |
+| `registry` / `pongo` / `pongo@<ref>` (declared) | any | as declared | as declared | n/a |
 
-> Sibling kong-ee detection only kicks in **after** `source: local` is in play (either user-declared or implied by a dev alias). A minimal `koda.yaml` with only `gateway.version: "3.9.1.0"` always goes to `pongo`, even if `../kong-ee` happens to exist — this prevents the "I thought I was running pongo but koda silently picked up a stale local clone" footgun.
+> Sibling kong-ee detection only kicks in **after** `assets: local` is in play (either user-declared or implied by a dev alias). A minimal `koda.yaml` with only `gateway.version: "3.9.1.0"` always goes to `pongo`, even if `../kong-ee` happens to exist — this prevents the "I thought I was running pongo but koda silently picked up a stale local clone" footgun.
 
 ### Walk-through 1: minimal `koda.yaml`, Kong Enterprise 3.9.1.0
 
@@ -78,13 +78,12 @@ koda run
 4. `gateway.edition`: not in yaml, no flag → infer from the 4-segment version → `enterprise`.
 5. `gateway.image`: not set → version registry resolves to `kong/kong-gateway:3.9.1.0`.
 6. Test image tag: `koda-b1-ee:3.9.1.0`.
-7. `assets.source`: no flag, no env, not in yaml, version is not a dev alias → default **`pongo`**.
-8. `assets.ref`: not set → default **`master`**.
-9. `assets.path`: not used by `pongo`.
+7. `assets`: no flag, no env, not in yaml, version is not a dev alias → default **`pongo@master`**.
+9. `assets_path`: not used by `pongo`.
 10. Cache materialised at `~/.cache/koda/assets/3.9.1.0/pongo/master/kong/`.
 11. `koda build` produces the test image; `koda run` syncs that cache entry into a Docker-managed assets volume and mounts that volume at `/kong`.
 
-### Walk-through 2: declared `source: local` with a sibling kong-ee checkout
+### Walk-through 2: declared `assets: local` with a sibling kong-ee checkout
 
 **Layout:**
 ```
@@ -99,8 +98,7 @@ koda run
 ```yaml
 gateway:
   version: "3.9.1.0"
-assets:
-  source: local
+assets: local
 ```
 
 **CLI:**
@@ -110,8 +108,8 @@ koda build
 
 **Decision chain:**
 1. … (steps 1–6 as above; edition is `enterprise`).
-2. `assets.source` = `local` (declared).
-3. `assets.ref` = unset, `assets.path` = unset → enter `local` **auto** mode.
+2. `assets` = `local` (declared).
+3. Ref portion unset, `assets_path` = unset → enter `local` **auto** mode.
 4. Probe `KODA_KONG_EE_SOURCE_DIR` (unset) → probe sibling `../kong-ee/.git` (found).
 5. Resolve `~/code/kong-ee` as the effective path.
 6. Drop into **live** mode: on each `koda run`, koda re-evaluates `~/code/kong-ee/` through the selector and refreshes the assets volume mounted at `/kong` when the selected tree changes. No host bind-mount, so Colima users are not affected.
@@ -134,9 +132,9 @@ koda build
 **Decision chain:**
 1. `gateway.edition` = `enterprise` (implied by `dev-ee`).
 2. `gateway.image` resolves to the dev kong-ee image from the registry.
-3. `assets.source`: `dev-ee` alias overrides the default to **`local`** — the dev workflow is meaningless against pongo or registry.
-4. `assets.path`: probe env (`KODA_KONG_EE_SOURCE_DIR`) → sibling `../kong-ee/.git`. Missing → fail with the same message as Walk-through 2.
-5. `assets.ref`: not set → koda inspects the dev image's `org.opencontainers.image.revision` label and **auto-pins** ref to that commit SHA.
+3. `assets`: `dev-ee` alias overrides the default to **`local`** — the dev workflow is meaningless against pongo or registry.
+4. `assets_path`: probe env (`KODA_KONG_EE_SOURCE_DIR`) → sibling `../kong-ee/.git`. Missing → fail with the same message as Walk-through 2.
+5. The ref portion is not set → koda inspects the dev image's `org.opencontainers.image.revision` label and **auto-pins** to that commit SHA.
 6. Both `ref` and `path` now resolved → **snapshot** mode at the pinned SHA.
 
 Result: spec assets are extracted from the exact commit kong-ee was built from, so helpers and the binary stay in lock-step.
@@ -152,8 +150,7 @@ Result: spec assets are extracted from the exact commit kong-ee was built from, 
 gateway:
   version: "3.9.1.0"
   edition: enterprise
-assets:
-  source: registry
+assets: registry
 ```
 
 **CLI:**
@@ -260,9 +257,8 @@ $GITHUB_WORKSPACE = /home/runner/work/kong-ee/kong-ee/
 gateway:
   edition: enterprise
   version: "3.9.1.0"
-assets:
-  source: local
-  path: ../kong-ee                # could also be omitted; sibling auto-detection picks it up
+assets: local
+assets_path: ../kong-ee           # could also be omitted; sibling auto-detection picks it up
 ```
 
 **CLI:**
@@ -283,16 +279,14 @@ koda up --assets local
 
 ### Example 3c — `local` remote (kong-ee fails fast)
 
-**Scenario.** A user attempts to drive Kong Enterprise 3.9.1.0 with only a ref, expecting koda to fetch the source like it does for OSS.
+**Scenario.** A user attempts to drive Kong Enterprise 3.9.1.0 with only `local@<ref>`, expecting koda to fetch the source like it does for OSS.
 
 **`koda.yaml`:**
 ```yaml
 gateway:
   edition: enterprise
   version: "3.9.1.0"
-assets:
-  source: local
-  ref: release/3.9.1.x
+assets: "local@release/3.9.1.x"
 ```
 
 **CLI:**
@@ -333,8 +327,7 @@ koda up --edition enterprise --kong-version 3.9.1.0 --assets local@release/3.9.1
 gateway:
   edition: enterprise
   version: "3.9.1.0"
-assets:
-  source: local
+assets: local
 ```
 
 **CLI:**
@@ -357,20 +350,18 @@ koda up
 
 Main flag: `--assets <source>[@<ref>]`
 
-| Long form | Sugar |
+| Example | Meaning |
 |---|---|
-| `--assets-source registry` | `--assets registry` |
-| `--assets-source pongo` | `--assets pongo` |
-| `--assets-source pongo --assets-ref master` | `--assets pongo@master` |
-| `--assets-source local` | `--assets local` |
-| `--assets-source local --assets-ref release/3.9.1.x` | `--assets local@release/3.9.1.x` |
-| `--assets-source local --assets-path ../kong-ee` | `--assets local --assets-path ../kong-ee` |
-| `--assets-source local --assets-ref X --assets-path Y` | `--assets local@X --assets-path Y` |
+| `--assets registry` | Pull `kong/kong-test-assets:<version>` |
+| `--assets pongo` | Use kong-pongo at the default `master` ref |
+| `--assets pongo@master` | Pin kong-pongo to a specific ref |
+| `--assets local` | Use the `local` source; mode depends on whether `--assets-path` is set or auto-detected |
+| `--assets local@release/3.9.1.x` | Use the `local` source at a pinned ref |
+| `--assets local --assets-path ../kong-ee` | Explicit live mode against a local checkout |
+| `--assets local@X --assets-path Y` | Explicit snapshot mode against checkout `Y` at ref `X` |
 
 Rules:
-- `--assets` and `--assets-source` are mutually exclusive (parsing errors when both are present).
 - `--assets-path` is always a standalone flag — paths can contain `@`, `:` (Windows drive letters), and other characters that would make a packed locator fragile.
-- `--assets-ref` remains independently settable; passing both `--assets foo@x` and `--assets-ref y` is an error.
 
 ## `koda.yaml` cheatsheet (Kong Enterprise 3.9.1.0)
 
@@ -383,14 +374,11 @@ gateway:
 
 # 2) Pinned registry image (offline CI / blessed builds)
 gateway: { version: "3.9.1.0", edition: enterprise }
-assets:
-  source: registry
+assets: registry
 
 # 3) Pongo at a specific kong-pongo tag
 gateway: { version: "3.9.1.0", edition: enterprise }
-assets:
-  source: pongo
-  ref: 3.9.1.0
+assets: "pongo@3.9.1.0"
 
 # 4) local snapshot (CI single commit)
 #    NOTE: koda.yaml does not interpolate env vars today (see Open questions §1).
@@ -399,26 +387,22 @@ assets:
 #    The literal example below is just to show shape — replace with real values
 #    or omit and rely on the CLI flags.
 gateway: { version: "3.9.1.0", edition: enterprise }
-assets:
-  source: local
-  ref: a1b2c3d4e5f6
-  path: /home/runner/work/kong-ee/kong-ee
+assets: "local@a1b2c3d4e5f6"
+assets_path: /home/runner/work/kong-ee/kong-ee
 
 # 5) local live (plugin author hacking on spec helpers)
 gateway: { version: "3.9.1.0", edition: enterprise }
-assets:
-  source: local
-  path: ../kong-ee   # or omit and let auto-detection find it
+assets: local
+assets_path: ../kong-ee   # or omit and let auto-detection find it
 
 # 6) local auto (sibling layout)
 gateway: { version: "3.9.1.0", edition: enterprise }
-assets:
-  source: local
+assets: local
 ```
 
 ## Open questions
 
-1. **Environment-variable interpolation in `koda.yaml`** — Example 3a shows `ref: ${SHA}`, but the loader does not currently expand env vars. Worth adding? Without it, CI users must pass `--assets-ref` via the command line.
+1. **Environment-variable interpolation in `koda.yaml`** — Example 3a would naturally become `assets: "local@${SHA}"`, but the loader does not currently expand env vars. Worth adding? Without it, CI users must keep passing the moving value via `--assets local@$GITHUB_SHA --assets-path ...` on the command line.
 2. **Hard fail vs silent fallback when `local` auto can't find a sibling.** Two choices:
     - **Fail loudly** with `set --assets-path or KODA_KONG_EE_SOURCE_DIR`. Predictable; prevents the "I thought I was testing local kong-ee but it ran pongo" footgun.
     - **Silently fall back to `pongo`.** Friendlier for fresh checkouts, but masks misconfiguration.
