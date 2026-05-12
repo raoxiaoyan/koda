@@ -82,7 +82,7 @@ koda run
 8. `assets.ref`:未设 → 默认 **`master`**。
 9. `assets.path`:`pongo` 不用。
 10. cache 落到 `~/.cache/koda/assets/3.9.1.0/pongo/master/kong/`。
-11. `koda build` 产出测试镜像;`koda run` 把那个 cache 目录 bind-mount 到 `/kong`。
+11. `koda build` 产出测试镜像;`koda run` 会把对应的 cache entry 同步进一个 Docker 管理的 assets volume,再把这个 volume 挂到 `/kong`。
 
 ### Walk-through 2:显式声明 `source: local`,sibling 有 kong-ee checkout
 
@@ -114,7 +114,7 @@ koda build
 3. `assets.ref` 未设、`assets.path` 未设 → 进入 `local` 的 **auto** 模式。
 4. 探测 `KODA_KONG_EE_SOURCE_DIR`(未设) → 探测 sibling `../kong-ee/.git`(找到)。
 5. 解析得到 `~/code/kong-ee` 作为实际 path。
-6. 落入 **live** 模式:每次 `koda run` 时把 `~/code/kong-ee/`(过 selector 之后)同步进 Kong 容器挂载的 assets volume。不走 host bind-mount,因此 Colima 用户不受影响。
+6. 落入 **live** 模式:每次 `koda run` 时都会重新用 selector 评估 `~/code/kong-ee/`,当筛选后的树发生变化时刷新 Kong 容器挂载的 assets volume。不走 host bind-mount,因此 Colima 用户不受影响。
 
 如果 env 和 sibling 都没有,koda 立刻报错:`set --assets-path or KODA_KONG_EE_SOURCE_DIR`。
 
@@ -274,10 +274,10 @@ koda up --assets local
 
 **koda 做了什么：**
 1. `ref` 不设 + `path` 能解析 → live 模式。
-2. 完全跳过 `git archive`;每次 `koda run` 时把 `~/code/kong-ee/` 经 selector 过滤后同步进 Docker 管理的 assets volume,容器在 `/kong` 上看到这个 volume。host bind-mount 被刻意避开,VM 后端的 Docker daemon(Colima)依旧可用。
+2. 完全跳过 `git archive`;每次 `koda run` 时重新用 selector 评估 `~/code/kong-ee/`,并在筛选后的树发生变化时刷新 Docker 管理的 assets volume,容器在 `/kong` 上看到这个 volume。host bind-mount 被刻意避开,VM 后端的 Docker daemon(Colima)依旧可用。
 3. Selector 决定哪些进 volume——`Makefile`、`bin/`、`spec/`、`spec-ee/` 保留;`docs/`、`.git/`、构建产物丢掉。host 端还有一道预检:`<path>` 看上去不像 Kong 布局就拒绝继续,避免静默错挂。
 
-**容器内的结果**：容器看到 `~/code/kong-ee/` 经过滤后的视图。保存 `spec/helpers.lua` 后,下一次 `koda run` 会先把 worktree 同步进 volume 再调 busted,所以改动会被带上,**无需重启 Kong 容器**。
+**容器内的结果**：容器看到 `~/code/kong-ee/` 经过滤后的视图。保存 `spec/helpers.lua` 后,下一次 `koda run` 会重新评估 worktree,并在需要时刷新 volume 再调 busted,所以改动会被带上,**无需重启 Kong 容器**。
 
 ---
 
@@ -345,7 +345,7 @@ koda up
 **koda 做了什么：**
 1. `ref` 不设 + `path` 不设 → auto 模式。
 2. 解析 `KODA_KONG_EE_SOURCE_DIR`(未设) → 检查 sibling `../kong-ee/.git`(找到)。
-3. 把解析出来的路径当成用户传了 `--assets-path` 一样,进入 live 模式(每次 run 时同步进 assets volume,机制见示例 3b)。
+3. 把解析出来的路径当成用户传了 `--assets-path` 一样,进入 live 模式(每次 run 时重新评估 worktree,并在需要时刷新 assets volume,机制见示例 3b)。
 
 **容器内的结果**：`/kong` 始终反映最近一次 `koda run` 时 `~/code/kong-ee/` 的状态。
 
@@ -422,6 +422,6 @@ assets:
     - **硬失败**,提示 `set --assets-path or KODA_KONG_EE_SOURCE_DIR`。可预期;避免"我以为在测本地 kong-ee,结果跑的是 pongo"的脚下踩坑。
     - **静默回退到 `pongo`**。对刚 checkout 出来的用户更友好,但掩盖了配置错误。
     建议:**硬失败**。
-3. **`live` 模式下的 resync 成本**。由于 live 模式和 snapshot / remote 一样走 Docker 管理的 assets volume,每次 `koda run` 都会把过 selector 之后的 worktree 再拷一遍进 volume。kong-ee 过完 selector 通常只剩几 MB,远小于 Kong 启动开销;但在很大的 worktree 或慢盘上,resync 可能开始可感。若真有压力,可以:
+3. **`live` 模式下的 resync 成本**。由于 live 模式和 snapshot / remote 一样走 Docker 管理的 assets volume,每次 `koda run` 都会重新评估过 selector 之后的 worktree,并在筛选后的树发生变化时刷新 volume。kong-ee 过完 selector 通常只剩几 MB,远小于 Kong 启动开销;但在很大的 worktree 或慢盘上,刷新成本可能开始可感。若真有压力,可以:
     - 对 selector 输出算 hash,内容没变就跳过 copy(便宜,可作为默认)。
     - 提供 opt-in 的 host bind-mount,给确信 Docker daemon 本地运行(比如原生 Linux)的用户;远程 / VM daemon 上自动 fallback 回 volume-sync。这个开关应该挂在 `runtime` 段,不挂在 `assets` 段。

@@ -82,7 +82,7 @@ koda run
 8. `assets.ref`: not set → default **`master`**.
 9. `assets.path`: not used by `pongo`.
 10. Cache materialised at `~/.cache/koda/assets/3.9.1.0/pongo/master/kong/`.
-11. `koda build` produces the test image; `koda run` bind-mounts that cache directory at `/kong`.
+11. `koda build` produces the test image; `koda run` syncs that cache entry into a Docker-managed assets volume and mounts that volume at `/kong`.
 
 ### Walk-through 2: declared `source: local` with a sibling kong-ee checkout
 
@@ -114,7 +114,7 @@ koda build
 3. `assets.ref` = unset, `assets.path` = unset → enter `local` **auto** mode.
 4. Probe `KODA_KONG_EE_SOURCE_DIR` (unset) → probe sibling `../kong-ee/.git` (found).
 5. Resolve `~/code/kong-ee` as the effective path.
-6. Drop into **live** mode: every `koda run` re-syncs `~/code/kong-ee/` (filtered through the selector) into the assets volume that the Kong container mounts at `/kong`. No host bind-mount, so Colima users are not affected.
+6. Drop into **live** mode: on each `koda run`, koda re-evaluates `~/code/kong-ee/` through the selector and refreshes the assets volume mounted at `/kong` when the selected tree changes. No host bind-mount, so Colima users are not affected.
 
 If neither the env var nor a sibling exists, koda fails fast with `set --assets-path or KODA_KONG_EE_SOURCE_DIR`.
 
@@ -274,10 +274,10 @@ koda up --assets local
 
 **What koda does.**
 1. `ref` unset + `path` resolves → live mode.
-2. Skip `git archive` entirely. On each `koda run`, re-sync `~/code/kong-ee/` through the selector into the Docker-managed assets volume that's mounted at `/kong`. Direct host bind-mount is intentionally avoided so VM-backed daemons (Colima) keep working.
+2. Skip `git archive` entirely. On each `koda run`, re-evaluate `~/code/kong-ee/` through the selector and refresh the Docker-managed assets volume mounted at `/kong` when the selected tree changes. Direct host bind-mount is intentionally avoided so VM-backed daemons (Colima) keep working.
 3. The selector controls what lands in the volume — `Makefile`, `bin/`, `spec/`, `spec-ee/` are kept; `docs/`, `.git/`, build artifacts are dropped. A host-side pre-flight refuses to proceed if `<path>` does not look Kong-shaped, to avoid silent mismounts.
 
-**Result inside the container.** The container sees a filtered view of `~/code/kong-ee/`. After saving `spec/helpers.lua`, the next `koda run` re-syncs the worktree before invoking busted, so the edit is picked up without restarting the Kong container.
+**Result inside the container.** The container sees a filtered view of `~/code/kong-ee/`. After saving `spec/helpers.lua`, the next `koda run` re-evaluates the worktree and refreshes the assets volume when needed, so the edit is picked up without restarting the Kong container.
 
 ---
 
@@ -345,7 +345,7 @@ koda up
 **What koda does.**
 1. `ref` unset + `path` unset → auto mode.
 2. Resolve `KODA_KONG_EE_SOURCE_DIR` (unset) → check sibling `../kong-ee/.git` (found).
-3. Treat the resolved path as if the user had supplied `--assets-path`; drop into live mode (re-sync into the assets volume on each run — see Example 3b for the mechanism).
+3. Treat the resolved path as if the user had supplied `--assets-path`; drop into live mode (re-evaluate the worktree on each run and refresh the assets volume when needed — see Example 3b for the mechanism).
 
 **Result inside the container.** `/kong` reflects the state of `~/code/kong-ee/` as of the latest `koda run`.
 
@@ -423,6 +423,6 @@ assets:
     - **Fail loudly** with `set --assets-path or KODA_KONG_EE_SOURCE_DIR`. Predictable; prevents the "I thought I was testing local kong-ee but it ran pongo" footgun.
     - **Silently fall back to `pongo`.** Friendlier for fresh checkouts, but masks misconfiguration.
     Recommendation: **fail loudly**.
-3. **Resync cost in `live` mode.** Because live mode goes through the same Docker-managed assets volume as snapshot/remote, every `koda run` re-copies the filtered worktree into the volume. For a kong-ee checkout post-selector that is usually only a few MB and well below the cost of a Kong restart, but on very large worktrees or slow filesystems the resync could become noticeable. If it does, we can:
+3. **Resync cost in `live` mode.** Because live mode goes through the same Docker-managed assets volume as snapshot/remote, each `koda run` re-evaluates the filtered worktree and refreshes the volume when the selected tree changes. For a kong-ee checkout post-selector that is usually only a few MB and well below the cost of a Kong restart, but on very large worktrees or slow filesystems the refresh could become noticeable. If it does, we can:
     - Hash the selector's output and skip the copy when unchanged (cheap, default-on).
     - Offer an opt-in direct host bind-mount for users who know their Docker daemon is local (e.g. native Linux), falling back to volume-sync on remote/VM daemons. The detection knob would live in `runtime`, not in `assets`.
