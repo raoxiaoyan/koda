@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -185,6 +186,80 @@ func ApplyFlags(cfg *ProjectConfig, version, edition, image string, uid int) {
 	if uid > 0 {
 		cfg.Runtime.UID = uid
 	}
+}
+
+// ApplyAssetsFlags overlays explicit --assets-* CLI flag values onto cfg.Assets.
+// Empty arguments leave the existing config value untouched so koda.yaml
+// remains the lower-priority default.
+func ApplyAssetsFlags(cfg *ProjectConfig, source, ref, path string) {
+	if source != "" {
+		cfg.Assets.Source = source
+	}
+	if ref != "" {
+		cfg.Assets.Ref = ref
+	}
+	if path != "" {
+		cfg.Assets.Path = path
+	}
+}
+
+// validAssetsSources is the closed set of public assets source values. It is
+// exposed via ValidateAssetsSource and through error messages so users see one
+// authoritative list.
+var validAssetsSources = []string{"registry", "pongo", "local"}
+
+// ValidAssetsSources returns the canonical lowercase list of accepted
+// assets.source values, in stable order.
+func ValidAssetsSources() []string {
+	out := make([]string, len(validAssetsSources))
+	copy(out, validAssetsSources)
+	return out
+}
+
+// ValidateAssetsSource reports an error when v is non-empty and not one of the
+// supported sources. Empty is allowed (the runtime resolver fills in a default
+// based on gateway.version and auto-detection).
+func ValidateAssetsSource(v string) error {
+	trimmed := strings.ToLower(strings.TrimSpace(v))
+	if trimmed == "" {
+		return nil
+	}
+	if slices.Contains(validAssetsSources, trimmed) {
+		return nil
+	}
+	return fmt.Errorf("invalid assets source %q (want one of: %s)", v, strings.Join(validAssetsSources, ", "))
+}
+
+// ParseAssetsShortcut splits a "--assets <source>[@<ref>]" value into its two
+// components. Both are lowercased and trimmed. An empty value returns
+// ("", "", nil) so callers can treat "flag unset" identically.
+//
+// Examples:
+//
+//	""              → ("", "", nil)
+//	"pongo"         → ("pongo", "", nil)
+//	"pongo@master"  → ("pongo", "master", nil)
+//	"local@a1b2c3"  → ("local", "a1b2c3", nil)
+//	"@master"       → error: missing source
+//	"pongo@"        → error: trailing @ with empty ref
+func ParseAssetsShortcut(value string) (string, string, error) {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return "", "", nil
+	}
+	source, ref, hasAt := strings.Cut(trimmed, "@")
+	source = strings.ToLower(strings.TrimSpace(source))
+	ref = strings.TrimSpace(ref)
+	if source == "" {
+		return "", "", fmt.Errorf("--assets %q: missing source before '@'", value)
+	}
+	if hasAt && ref == "" {
+		return "", "", fmt.Errorf("--assets %q: empty ref after '@'", value)
+	}
+	if err := ValidateAssetsSource(source); err != nil {
+		return "", "", err
+	}
+	return source, ref, nil
 }
 
 // LuaPlugins returns only the Lua-type plugins.

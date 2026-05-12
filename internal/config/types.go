@@ -17,6 +17,7 @@ type ProjectConfig struct {
 	KodaVersionsDir string `yaml:"koda_versions_dir" mapstructure:"koda_versions_dir"`
 
 	Gateway       GatewayConfig       `yaml:"gateway"       mapstructure:"gateway"`
+	Assets        AssetsConfig        `yaml:"assets"        mapstructure:"assets"`
 	Compatibility CompatibilityConfig `yaml:"compatibility" mapstructure:"compatibility"`
 	Matrix        MatrixConfig        `yaml:"matrix"        mapstructure:"matrix"`
 	Plugins       []PluginConfig      `yaml:"plugins"       mapstructure:"plugins"`
@@ -25,6 +26,37 @@ type ProjectConfig struct {
 	Test          TestConfig          `yaml:"test"          mapstructure:"test"`
 	Runtime       RuntimeConfig       `yaml:"runtime"       mapstructure:"runtime"`
 	Output        OutputConfig        `yaml:"output"        mapstructure:"output"`
+}
+
+// AssetsConfig declares how to materialize the Kong /kong test-asset tree
+// (helpers, fixtures, bin/busted) that koda mounts at runtime.
+//
+// Sources:
+//
+//	pongo    — download kong-pongo's kong-versions/<v>/kong/ at `ref` (default for released Kong versions)
+//	registry — extract /kong from kong/kong-test-assets:<kong_version>
+//	local    — a Kong source checkout. Behaviour depends on which of `ref` and
+//	           `path` are set; see the table in docs/design/assets-simplification.md:
+//	             path + ref → snapshot (`git archive` at ref)
+//	             path only  → live      (re-sync the worktree on every run)
+//	             ref only   → remote    (OSS only: codeload pull; kong-ee errors)
+//	             neither    → auto      (auto-detect a sibling checkout per edition)
+type AssetsConfig struct {
+	// Source is one of: registry, pongo, local. Empty resolves to "pongo" for
+	// released versions and to "local" for the dev / dev-ee aliases — see
+	// runtime.Environment.detectAssetsSource for the full priority list.
+	Source string `yaml:"source" mapstructure:"source"`
+
+	// Ref pins the upstream reference for pongo / local sources. For pongo it
+	// is a kong-pongo branch / tag / commit; for local it is a git ref
+	// understood by `git archive` (or a github ref for the OSS codeload
+	// fallback).
+	Ref string `yaml:"ref" mapstructure:"ref"`
+
+	// Path points at a local Kong checkout. Ignored for registry / pongo.
+	// For local, the edition (oss / enterprise) is taken from gateway.edition;
+	// koda picks kong vs kong-ee accordingly when auto-detecting.
+	Path string `yaml:"path" mapstructure:"path"`
 }
 
 // GatewayConfig describes which Kong to run.

@@ -1,0 +1,17 @@
+# Local build output
+/bin/
+/dist/
+/koda
+
+# Local koda workspace dropped into plugin projects
+.koda/
+
+# Go build artifacts
+*.test
+*.out
+coverage.txt
+
+# Editor / OS noise
+.idea/
+.vscode/
+.DS_Store

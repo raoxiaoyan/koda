@@ -86,6 +86,173 @@ func TestLoadSupportsComposeLikeCustomServiceMap(t *testing.T) {
 	}
 }
 
+func TestLoadParsesAssetsSection(t *testing.T) {
+	projectDir := t.TempDir()
+	configPath := filepath.Join(projectDir, "koda.yaml")
+	configText := `version: "2.0"
+assets:
+  source: pongo
+  ref: master
+  path: ./vendor/kong
+`
+	if err := os.WriteFile(configPath, []byte(configText), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	cfg, _, err := Load(projectDir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Assets.Source != "pongo" {
+		t.Errorf("assets.source = %q, want pongo", cfg.Assets.Source)
+	}
+	if cfg.Assets.Ref != "master" {
+		t.Errorf("assets.ref = %q, want master", cfg.Assets.Ref)
+	}
+	if cfg.Assets.Path != "./vendor/kong" {
+		t.Errorf("assets.path = %q, want ./vendor/kong", cfg.Assets.Path)
+	}
+}
+
+func TestLoadDefaultAssetsSourceIsEmpty(t *testing.T) {
+	projectDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(projectDir, "koda.yaml"), []byte(`version: "2.0"`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err := Load(projectDir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Assets.Source != "" {
+		t.Errorf("expected default source empty (resolver picks default), got %q", cfg.Assets.Source)
+	}
+}
+
+func TestApplyAssetsFlagsOverridesConfig(t *testing.T) {
+	cfg := &ProjectConfig{Assets: AssetsConfig{Source: "registry", Ref: "", Path: "./old"}}
+
+	ApplyAssetsFlags(cfg, "pongo", "master", "./new")
+
+	if cfg.Assets.Source != "pongo" {
+		t.Errorf("Source = %q, want pongo", cfg.Assets.Source)
+	}
+	if cfg.Assets.Ref != "master" {
+		t.Errorf("Ref = %q, want master", cfg.Assets.Ref)
+	}
+	if cfg.Assets.Path != "./new" {
+		t.Errorf("Path = %q, want ./new", cfg.Assets.Path)
+	}
+}
+
+func TestApplyAssetsFlagsPreservesUnsetFlags(t *testing.T) {
+	cfg := &ProjectConfig{Assets: AssetsConfig{Source: "registry", Ref: "abc123", Path: "./vendor"}}
+
+	ApplyAssetsFlags(cfg, "", "", "")
+
+	if cfg.Assets.Source != "registry" {
+		t.Errorf("Source mutated to %q", cfg.Assets.Source)
+	}
+	if cfg.Assets.Ref != "abc123" {
+		t.Errorf("Ref mutated to %q", cfg.Assets.Ref)
+	}
+	if cfg.Assets.Path != "./vendor" {
+		t.Errorf("Path mutated to %q", cfg.Assets.Path)
+	}
+}
+
+func TestApplyAssetsFlagsAppliesPartialOverrides(t *testing.T) {
+	cfg := &ProjectConfig{Assets: AssetsConfig{Source: "registry", Ref: "old", Path: "./old"}}
+
+	ApplyAssetsFlags(cfg, "", "new-ref", "")
+
+	if cfg.Assets.Source != "registry" {
+		t.Errorf("Source mutated to %q", cfg.Assets.Source)
+	}
+	if cfg.Assets.Ref != "new-ref" {
+		t.Errorf("Ref = %q, want new-ref", cfg.Assets.Ref)
+	}
+	if cfg.Assets.Path != "./old" {
+		t.Errorf("Path mutated to %q", cfg.Assets.Path)
+	}
+}
+
+func TestValidateAssetsSourceAcceptsCanonicalValues(t *testing.T) {
+	for _, src := range []string{"registry", "pongo", "local", "REGISTRY", "Local"} {
+		if err := ValidateAssetsSource(src); err != nil {
+			t.Errorf("ValidateAssetsSource(%q) returned %v", src, err)
+		}
+	}
+}
+
+func TestValidateAssetsSourceAcceptsEmpty(t *testing.T) {
+	if err := ValidateAssetsSource(""); err != nil {
+		t.Errorf("empty should be allowed (runtime fills default), got %v", err)
+	}
+}
+
+func TestValidateAssetsSourceRejectsLegacyAndUnknown(t *testing.T) {
+	for _, src := range []string{"local-kong", "local-kong-ee", "dir", "junk"} {
+		if err := ValidateAssetsSource(src); err == nil {
+			t.Errorf("ValidateAssetsSource(%q) accepted a value it should reject", src)
+		}
+	}
+}
+
+func TestParseAssetsShortcutEmpty(t *testing.T) {
+	src, ref, err := ParseAssetsShortcut("")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if src != "" || ref != "" {
+		t.Errorf("expected empty result, got (%q, %q)", src, ref)
+	}
+}
+
+func TestParseAssetsShortcutSourceOnly(t *testing.T) {
+	src, ref, err := ParseAssetsShortcut("pongo")
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	if src != "pongo" || ref != "" {
+		t.Errorf("got (%q, %q)", src, ref)
+	}
+}
+
+func TestParseAssetsShortcutSourceAndRef(t *testing.T) {
+	src, ref, err := ParseAssetsShortcut("local@release/3.9.1.x")
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	if src != "local" || ref != "release/3.9.1.x" {
+		t.Errorf("got (%q, %q)", src, ref)
+	}
+}
+
+func TestParseAssetsShortcutLowercasesSource(t *testing.T) {
+	src, _, err := ParseAssetsShortcut("Pongo@master")
+	if err != nil || src != "pongo" {
+		t.Errorf("expected lowercase pongo, got %q (err=%v)", src, err)
+	}
+}
+
+func TestParseAssetsShortcutRejectsEmptySource(t *testing.T) {
+	if _, _, err := ParseAssetsShortcut("@master"); err == nil {
+		t.Error("expected error for missing source before '@'")
+	}
+}
+
+func TestParseAssetsShortcutRejectsTrailingAt(t *testing.T) {
+	if _, _, err := ParseAssetsShortcut("pongo@"); err == nil {
+		t.Error("expected error for empty ref after '@'")
+	}
+}
+
+func TestParseAssetsShortcutRejectsUnknownSource(t *testing.T) {
+	if _, _, err := ParseAssetsShortcut("dir@master"); err == nil {
+		t.Error("expected error for retired source 'dir'")
+	}
+}
+
 func TestLoadRejectsDirectServicesEntry(t *testing.T) {
 	projectDir := t.TempDir()
 	configPath := filepath.Join(projectDir, "koda.yaml")
