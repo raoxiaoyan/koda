@@ -85,7 +85,7 @@ jobs:
           echo "$tags"
           echo "$tags" | grep -E '^koda-[A-Za-z0-9._-]+-ce:3\.9\.0$'
 
-      - name: Smoke up (with --assets shortcut: pongo@master)
+      - name: "Smoke up (with --assets shortcut: pongo@master)"
         run: ./bin/koda up -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0 --assets pongo@master
 
       - name: Reject --assets + --assets-source mutex violation
@@ -114,7 +114,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if ./bin/koda up -C "$PWD/fixtures/cli-smoke-plugin" --edition enterprise --kong-version 3.9.1.0 \
+          if KONG_LICENSE_DATA="$(cat "$PWD/license.json")" \
+             ./bin/koda up -C "$PWD/fixtures/cli-smoke-plugin" --edition enterprise --kong-version 3.9.1.0 \
               --assets local@release/3.9.1.x 2>/tmp/assets-eeremote.txt; then
             echo "expected non-zero exit when kong-ee remote is attempted without a local checkout" >&2
             exit 1
