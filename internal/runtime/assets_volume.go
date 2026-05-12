@@ -21,13 +21,6 @@ import (
 	"github.com/kong/koda/internal/log"
 )
 
-// assetsSyncImage is the throwaway image used to seed the assets docker volume
-// from the host cache. Anything with a working /bin/true works — we only need
-// docker cp to copy files into the volume. busybox is ~2 MB vs the kong test
-// image (~600 MB) and avoids pulling Kong when the user only ran 'koda cache'
-// commands.
-const assetsSyncImage = "busybox:latest"
-
 // assetsDescriptorLabel records which host cache directory was last copied
 // into a koda assets volume. When it matches the current descriptor we skip
 // the destroy+resync cycle entirely.
@@ -51,14 +44,55 @@ func (e *Environment) ensureAssetsVolume(ctx context.Context) error {
 		return nil
 	}
 
-	if err := e.removeAssetsVolume(ctx); err != nil {
+	return seedAssetsVolume(ctx, descriptor,
+		e.removeAssetsVolume,
+		e.createAssetsVolume,
+		e.copyAssetsToVolume,
+	)
+}
+
+// seedAssetsVolume orchestrates the two-phase seed-then-stamp cycle:
+//
+//  1. Seed phase: create the volume with no descriptor label, copy files in.
+//     The empty label prevents the early-return check from treating a
+//     partially-filled volume as complete.
+//  2. Stamp phase: recreate the volume with the descriptor label and copy
+//     again.  The descriptor is written only after a verified complete copy,
+//     so the label is a reliable "fully seeded" signal.
+//
+// Any copy failure triggers an immediate removeAssetsVolume so the broken
+// volume cannot poison the next run's early-return check.  Docker volumes
+// do not support label updates, which is why two create+copy passes are
+// needed to atomically associate the descriptor with a verified copy.
+func seedAssetsVolume(
+	ctx context.Context,
+	descriptor string,
+	removeFn func(context.Context) error,
+	createFn func(context.Context, string) error,
+	copyFn func(context.Context) error,
+) error {
+	// ── Seed phase ──────────────────────────────────────────────────────────
+	if err := removeFn(ctx); err != nil {
 		return fmt.Errorf("resetting test assets volume: %w", err)
 	}
-	if err := e.createAssetsVolume(ctx, descriptor); err != nil {
+	if err := createFn(ctx, ""); err != nil {
 		return fmt.Errorf("creating test assets volume: %w", err)
 	}
-	if err := e.copyAssetsToVolume(ctx); err != nil {
+	if err := copyFn(ctx); err != nil {
+		_ = removeFn(ctx) // remove so no descriptor-less stub lingers
 		return fmt.Errorf("syncing test assets volume: %w", err)
+	}
+
+	// ── Stamp phase ─────────────────────────────────────────────────────────
+	if err := removeFn(ctx); err != nil {
+		return fmt.Errorf("stamping assets volume descriptor (remove): %w", err)
+	}
+	if err := createFn(ctx, descriptor); err != nil {
+		return fmt.Errorf("stamping assets volume descriptor (create): %w", err)
+	}
+	if err := copyFn(ctx); err != nil {
+		_ = removeFn(ctx) // remove so the descriptor label isn't left on an incomplete volume
+		return fmt.Errorf("stamping assets volume descriptor (copy): %w", err)
 	}
 	return nil
 }
@@ -84,13 +118,16 @@ func (e *Environment) inspectAssetsVolume(ctx context.Context) (dockervolume.Vol
 }
 
 func (e *Environment) createAssetsVolume(ctx context.Context, descriptor string) error {
+	labels := map[string]string{
+		"koda": "true",
+		"ns":   e.ns.Base,
+	}
+	if descriptor != "" {
+		labels[assetsDescriptorLabel] = descriptor
+	}
 	_, err := e.cli.VolumeCreate(ctx, dockervolume.CreateOptions{
-		Name: e.assetsVolumeName(),
-		Labels: map[string]string{
-			"koda":                 "true",
-			"ns":                   e.ns.Base,
-			assetsDescriptorLabel:  descriptor,
-		},
+		Name:   e.assetsVolumeName(),
+		Labels: labels,
 	})
 	return err
 }
@@ -103,6 +140,15 @@ func (e *Environment) removeAssetsVolume(ctx context.Context) error {
 	return err
 }
 
+// assetsSyncImage returns the image used for the throwaway container that
+// holds the volume mount during CopyToContainer. We reuse the Kong test image
+// rather than pulling a separate busybox image: by the time copyAssetsToVolume
+// is reached (via RunTests / Shell / tail), the test image is always present
+// locally, so no Docker Hub access is required.
+func (e *Environment) assetsSyncImage() string {
+	return e.kongImage()
+}
+
 func (e *Environment) copyAssetsToVolume(ctx context.Context) error {
 	archive, err := tarDirectory(e.assetsDir)
 	if err != nil {
@@ -110,14 +156,11 @@ func (e *Environment) copyAssetsToVolume(ctx context.Context) error {
 	}
 	defer archive.Close()
 
-	if err := e.pullImage(ctx, assetsSyncImage); err != nil {
-		return fmt.Errorf("pulling sync image %s: %w", assetsSyncImage, err)
-	}
-
+	syncImage := e.assetsSyncImage()
 	containerName := e.ns.ContainerName("assets-sync")
 	e.removeContainer(ctx, containerName) //nolint:errcheck
 	resp, err := e.cli.ContainerCreate(ctx, &container.Config{
-		Image: assetsSyncImage,
+		Image: syncImage,
 		User:  "root",
 		Cmd:   []string{"true"},
 	}, &container.HostConfig{

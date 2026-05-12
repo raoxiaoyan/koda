@@ -217,8 +217,10 @@ func (e *Environment) buildLocalProvider(ctx context.Context, cache *assets.Cach
 	// Auto-pin ref from the dev image's revision label when the user hasn't
 	// set one explicitly. This keeps spec helpers in lock-step with the
 	// binary that ships in the base image.
-	if ref == "" && e.kv.IsDevelopmentAlias() {
-		rev, err := imageRevisionLabel(ctx, e.cli, e.baseImage())
+	// Skip when mode is already live: the caller explicitly chose an unpinned
+	// worktree and silently downgrading to snapshot would defeat that intent.
+	if ref == "" && e.kv.IsDevelopmentAlias() && mode != assets.ModeLive {
+		rev, err := e.revisionLabelFn(ctx, e.cli, e.baseImage())
 		if err != nil {
 			return nil, fmt.Errorf("auto-resolving assets.ref from %s: %w", e.baseImage(), err)
 		}

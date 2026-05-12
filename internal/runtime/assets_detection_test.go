@@ -1,9 +1,12 @@
 package runtime
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
+
+	dockerclient "github.com/docker/docker/client"
 
 	"github.com/kong/koda/internal/assets"
 	"github.com/kong/koda/internal/config"
@@ -241,5 +244,61 @@ func TestDetectAssetsSourceOSSEnvOverride(t *testing.T) {
 	wantPath, _ := filepath.Abs(override)
 	if res.autoPath != wantPath {
 		t.Errorf("expected autoPath = %q, got %q", wantPath, res.autoPath)
+	}
+}
+
+// ─── buildLocalProvider: dev alias + explicit live mode ─────────────────────
+
+// newBuildLocalEnv creates an Environment wired for buildLocalProvider tests.
+// revisionLabelFn is set to the provided stub so Docker is never called.
+func newBuildLocalEnv(
+	t *testing.T,
+	kongVersion, edition string,
+	revisionLabelFn func(context.Context, *dockerclient.Client, string) (string, error),
+) *Environment {
+	t.Helper()
+	cfg := &config.ProjectConfig{}
+	cfg.Gateway.Edition = edition
+	return &Environment{
+		kv:              &versions.KongVersion{Version: kongVersion},
+		cfg:             cfg,
+		cli:             nil, // must not be reached when live mode skips auto-pin
+		revisionLabelFn: revisionLabelFn,
+	}
+}
+
+// mustNotAutoPinFn returns a revisionLabelFn stub that fails the test if called.
+func mustNotAutoPinFn(t *testing.T) func(context.Context, *dockerclient.Client, string) (string, error) {
+	t.Helper()
+	return func(_ context.Context, _ *dockerclient.Client, img string) (string, error) {
+		t.Errorf("auto-pin must not be called in live mode (image=%q)", img)
+		return "", nil
+	}
+}
+
+// TestBuildLocalProviderDevAliasLiveModeSkipsAutoPinOSS reproduces the bug
+// where --kong-version dev --assets local --assets-path ../kong was silently
+// downgraded to snapshot mode because auto-pin fired unconditionally.
+func TestBuildLocalProviderDevAliasLiveModeSkipsAutoPinOSS(t *testing.T) {
+	env := newBuildLocalEnv(t, versions.DevelopmentVersionAlias, "oss", mustNotAutoPinFn(t))
+	p, err := env.buildLocalProvider(context.Background(), nil, assets.ModeLive, "/tmp/kong")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if p == nil {
+		t.Fatal("expected a non-nil provider")
+	}
+}
+
+// TestBuildLocalProviderDevEEAliasLiveModeSkipsAutoPinEE is the enterprise
+// counterpart: --kong-version dev-ee --assets local --assets-path ../kong-ee.
+func TestBuildLocalProviderDevEEAliasLiveModeSkipsAutoPinEE(t *testing.T) {
+	env := newBuildLocalEnv(t, versions.DevelopmentEEVersionAlias, "enterprise", mustNotAutoPinFn(t))
+	p, err := env.buildLocalProvider(context.Background(), nil, assets.ModeLive, "/tmp/kong-ee")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if p == nil {
+		t.Fatal("expected a non-nil provider")
 	}
 }
