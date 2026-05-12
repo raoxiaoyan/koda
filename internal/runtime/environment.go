@@ -39,21 +39,27 @@ type Environment struct {
 	uid         ResolvedUID
 	timeout     time.Duration
 	versionsDir string // path to koda's versions/ directory
+	// project is the absolute plugin project root. Kept on the struct so
+	// helpers that decide configuration based on neighbouring directories
+	// (e.g. auto-detecting a sibling kong/kong-ee checkout) do not need it
+	// threaded through every call.
+	project string
 
-	testAssetsImageRef  string
-	testImageRef        string
-	developmentRevision string
+	testImageRef string
+	assetsDir    string // host directory materialized by internal/assets, mounted at /kong
 }
 
 const defaultKongPrefix = "/kong/servroot"
 
 // NewEnvironment creates an Environment. Call Up() to start containers.
+// projectPath is the absolute plugin project root; pass "" if unknown.
 func NewEnvironment(
 	cli *dockerclient.Client,
 	ns Namespace,
 	kv *versions.KongVersion,
 	cfg *config.ProjectConfig,
 	versionsDir string,
+	projectPath string,
 ) (*Environment, error) {
 	timeout, err := time.ParseDuration(cfg.Runtime.HealthTimeout)
 	if err != nil {
@@ -67,6 +73,7 @@ func NewEnvironment(
 		uid:         ResolveUID(&cfg.Runtime),
 		timeout:     timeout,
 		versionsDir: versionsDir,
+		project:     projectPath,
 	}, nil
 }
 
@@ -119,29 +126,18 @@ func (e *Environment) Up(ctx context.Context, projectPath string) error {
 		return fmt.Errorf("pulling %s: %w", baseImg, err)
 	}
 
-	testAssetsImg, testImg, err := e.ResolveTestImageRefs(ctx)
-	if err != nil {
-		return fmt.Errorf("resolving test image refs: %w", err)
-	}
-	if e.kv.IsDevelopmentAlias() && !builder.ImageExists(ctx, e.cli, testImg) && !builder.ImageExists(ctx, e.cli, testAssetsImg) {
-		sourceRepo := e.kv.DevelopmentSourceRepo()
-		sourceDir := builder.ResolveLocalRepoDir(sourceRepo, projectPath, e.versionsDir)
-		if sourceDir != "" {
-			log.Infof("Development assets source: local %s checkout at %s", sourceRepo, sourceDir)
-		} else {
-			log.Infof("Development assets source: GitHub archive for %s at commit %s", sourceRepo, e.DevelopmentRevision())
-		}
-		log.Step("Building development assets image %s", testAssetsImg)
-		if err := builder.BuildDevelopmentAssetsImage(ctx, e.cli, baseImg, sourceRepo, e.DevelopmentRevision(), testAssetsImg, sourceDir, false); err != nil {
-			return fmt.Errorf("building development assets image: %w", err)
-		}
+	testImg := e.ResolveTestImage()
+
+	// Materialize spec assets to a host cache directory; bind-mounted later.
+	if err := e.ensureAssets(ctx); err != nil {
+		return fmt.Errorf("preparing test assets: %w", err)
 	}
 
 	// Resolve or export the Dockerfile for the current version.
 	// Priority: versions/{version}/Dockerfile.test > embedded Dockerfile.test
 	dockerfilePath := e.ensureDockerfile(false)
 
-	if err := builder.EnsureTestImage(ctx, e.cli, baseImg, testAssetsImg, testImg, dockerfilePath); err != nil {
+	if err := builder.EnsureTestImage(ctx, e.cli, baseImg, testImg, dockerfilePath); err != nil {
 		return fmt.Errorf("building test image: %w", err)
 	}
 
@@ -194,7 +190,7 @@ func (e *Environment) ensureDockerfile(forceExport bool) string {
 	// Forced build export: refresh the template in the version directory.
 	if forceExport {
 		if err := os.MkdirAll(versionDir, 0755); err == nil {
-			if err := builder.ExportDockerfile(versionDockerfile, e.baseImage(), e.exportTestAssetsImage(), templateDockerfile); err == nil {
+			if err := builder.ExportDockerfile(versionDockerfile, e.baseImage(), templateDockerfile); err == nil {
 				log.Infof("Exported Dockerfile → %s", versionDockerfile)
 				log.Infof("Customize it for Kong %s if needed, then run 'koda build --force' again", e.kv.Version)
 			} else {
@@ -212,7 +208,7 @@ func (e *Environment) ensureDockerfile(forceExport bool) string {
 
 	// First up: export into the version directory so users know they can customize it.
 	if err := os.MkdirAll(versionDir, 0755); err == nil {
-		if err := builder.ExportDockerfile(versionDockerfile, e.baseImage(), e.exportTestAssetsImage(), templateDockerfile); err == nil {
+		if err := builder.ExportDockerfile(versionDockerfile, e.baseImage(), templateDockerfile); err == nil {
 			log.Infof("Exported Dockerfile → %s", versionDockerfile)
 			log.Infof("You can customize it and run 'koda build --force' to apply changes")
 			return versionDockerfile
@@ -230,30 +226,16 @@ func (e *Environment) ResolveDockerfile(forceExport bool) string {
 	return e.ensureDockerfile(forceExport)
 }
 
-// kongSpecDir returns the path to the Kong spec helpers directory for this version,
-// if it exists under versions/<version>/spec/.
-// Returns "" if not found — tests that don't use spec.helpers still work fine.
-func (e *Environment) kongSpecDir() string {
-	if e.versionsDir == "" {
-		return ""
-	}
-	dir := filepath.Join(e.versionsDir, e.kv.AssetsRelease(), "spec")
-	if info, err := os.Stat(dir); err == nil && info.IsDir() {
-		return dir
-	}
-	return ""
-}
-
 // RunTests executes busted inside the Kong test container.
 func (e *Environment) RunTests(ctx context.Context, projectPath string, bustedArgs []string) error {
 	e.checkDeprecatedEnv()
+	if err := e.ensureAssetsVolume(ctx); err != nil {
+		return err
+	}
 	if err := e.clearRuntimeVolume(ctx); err != nil {
 		return fmt.Errorf("resetting Kong runtime volume: %w", err)
 	}
-	kongImage, err := e.kongImage(ctx)
-	if err != nil {
-		return fmt.Errorf("resolving Kong test image: %w", err)
-	}
+	kongImage := e.kongImage()
 
 	specDir := e.cfg.Test.SpecDir
 	if specDir == "" {
@@ -440,7 +422,7 @@ func shellQuoteArg(arg string) string {
 }
 
 // Down removes all containers and the network. No files left on host.
-// The test image (koda/kong:x.y.z-test) is preserved in Docker's image cache.
+// The test image (koda-<spec>-<edition>:<kong-version>) is preserved in Docker's image cache.
 func (e *Environment) Down(ctx context.Context) error {
 	log.Info("Tearing down", "ns", e.ns.Base)
 	removed, err := e.removeNamespaceContainers(ctx)
@@ -471,13 +453,13 @@ func (e *Environment) Down(ctx context.Context) error {
 func (e *Environment) Shell(ctx context.Context, projectPath string) error {
 	log.Infof("Opening shell in Kong %s (plugin mounted at /custom-plugin)", e.kv.Version)
 	log.Infof("Type 'exit' to leave")
+	if err := e.ensureAssetsVolume(ctx); err != nil {
+		return err
+	}
 	if err := e.prepareRuntimeVolume(ctx); err != nil {
 		return fmt.Errorf("runtime volume: %w", err)
 	}
-	kongImage, err := e.kongImage(ctx)
-	if err != nil {
-		return fmt.Errorf("resolving Kong test image: %w", err)
-	}
+	kongImage := e.kongImage()
 
 	resp, err := e.cli.ContainerCreate(ctx, &container.Config{
 		Image:        kongImage,
@@ -560,10 +542,10 @@ func (e *Environment) TailFile(ctx context.Context, projectPath, filePath string
 
 	containerName := fmt.Sprintf("%s-tail", e.ns.Base)
 	e.removeContainer(ctx, containerName) //nolint:errcheck
-	kongImage, err := e.kongImage(ctx)
-	if err != nil {
-		return "", fmt.Errorf("resolving Kong test image: %w", err)
+	if err := e.ensureAssetsVolume(ctx); err != nil {
+		return "", err
 	}
+	kongImage := e.kongImage()
 	resp, err := e.cli.ContainerCreate(ctx, &container.Config{
 		Image: kongImage,
 		Cmd:   []string{"bash", "-c", script, "koda-tail", filePath},
@@ -916,10 +898,7 @@ func (e *Environment) runMigrations(ctx context.Context) error {
 		cmd = []string{"kong", "migrations", "bootstrap"}
 	}
 	name := e.ns.ContainerName("migrations")
-	kongImage, err := e.kongImage(ctx)
-	if err != nil {
-		return fmt.Errorf("resolving Kong test image: %w", err)
-	}
+	kongImage := e.kongImage()
 
 	resp, err := e.cli.ContainerCreate(ctx, &container.Config{
 		Image: kongImage,
@@ -928,6 +907,13 @@ func (e *Environment) runMigrations(ctx context.Context) error {
 		// No User: run as kong to write Kong-owned dirs
 	}, &container.HostConfig{
 		NetworkMode: container.NetworkMode(e.ns.NetworkName()),
+		// Mount the servroot volume so Kong has a writable /kong/servroot
+		// regardless of how /kong is owned in the image layer.
+		Mounts: []mount.Mount{{
+			Type:   mount.TypeVolume,
+			Source: e.runtimeVolumeName(),
+			Target: defaultKongPrefix,
+		}},
 	}, nil, nil, name)
 	if err != nil {
 		return err
@@ -1012,10 +998,7 @@ func (e *Environment) clearRuntimeVolume(ctx context.Context) error {
 func (e *Environment) runRuntimeHelper(ctx context.Context, name string, cmd []string) error {
 	containerName := e.ns.ContainerName(name)
 	e.removeContainer(ctx, containerName) //nolint:errcheck
-	kongImage, err := e.kongImage(ctx)
-	if err != nil {
-		return fmt.Errorf("resolving Kong test image: %w", err)
-	}
+	kongImage := e.kongImage()
 	resp, err := e.cli.ContainerCreate(ctx, &container.Config{
 		Image: kongImage,
 		User:  "root",
@@ -1065,21 +1048,21 @@ func (e *Environment) kongMounts(projectPath string, pluginReadOnly bool) []moun
 		},
 	}
 
-	if specHelpers := e.kongSpecDir(); specHelpers != "" {
-		log.Debugf("Mounting Kong spec helpers from %s", specHelpers)
+	// Bind-mount the materialized assets tree at /kong so containers see
+	// Makefile, bin/busted, spec/, and spec-ee/ regardless of how they were
+	// fetched. The source cache stays on the host, but containers consume a
+	// Docker-managed volume populated over the API so remote/VM daemons such as
+	// Colima do not need direct access to the cache path.
+	if e.assetsDir != "" {
+		log.Debugf("Mounting test assets volume %s", e.assetsVolumeName())
 		mounts = append(mounts, mount.Mount{
-			Type:     mount.TypeBind,
-			Source:   specHelpers,
-			Target:   "/kong/spec",
+			Type:     mount.TypeVolume,
+			Source:   e.assetsVolumeName(),
+			Target:   "/kong",
 			ReadOnly: true,
 		})
 	} else {
-		assetsVersion := e.kv.AssetsRelease()
-		log.Debugf("No Kong spec helpers found at versions/%s/spec/ — skipping mount", assetsVersion)
-		if assetsVersion != e.kv.Version {
-			log.Debugf("Kong alias %s reuses helper assets from versions/%s/spec/", e.kv.Version, assetsVersion)
-		}
-		log.Debugf("If your tests use 'require spec.helpers', add the files to versions/%s/spec/", assetsVersion)
+		log.Debugf("Skipping /kong mount: assets directory not materialized yet")
 	}
 
 	return mounts
@@ -1181,52 +1164,20 @@ func (e *Environment) baseImage() string {
 	return e.kv.ImageRef(e.cfg.Gateway.Edition)
 }
 
-// ResolveTestImageRefs returns the test-assets and test image tags for the current Kong selection.
-// Development aliases resolve to commit-specific local tags derived from the base image revision label.
-func (e *Environment) ResolveTestImageRefs(ctx context.Context) (string, string, error) {
-	if e.testAssetsImageRef != "" && e.testImageRef != "" {
-		return e.testAssetsImageRef, e.testImageRef, nil
+// ResolveTestImage returns the local tag for the test image derived from the
+// effective Kong base image. The test image is spec-agnostic — spec assets are
+// bind-mounted at runtime, so a single tag covers every assets.source choice.
+func (e *Environment) ResolveTestImage() string {
+	if e.testImageRef == "" {
+		e.testImageRef = builder.TestImageTag(e.cfg.Gateway.Edition, e.kv.Version)
 	}
-
-	testAssetsImg := builder.TestAssetsImageTag(e.kv.AssetsRelease())
-	testImg := builder.TestImageTag(e.baseImage())
-	e.developmentRevision = ""
-
-	if e.kv.IsDevelopmentAlias() {
-		revision, err := builder.ResolveImageRevision(ctx, e.cli, e.baseImage())
-		if err != nil {
-			return "", "", err
-		}
-		e.developmentRevision = revision
-		testAssetsImg = builder.DevelopmentTestAssetsImageTag(e.kv.Version, revision)
-		testImg = builder.TestImageTagWithVariant(e.baseImage(), revision)
-	}
-
-	e.testAssetsImageRef = testAssetsImg
-	e.testImageRef = testImg
-	return testAssetsImg, testImg, nil
+	return e.testImageRef
 }
 
-func (e *Environment) exportTestAssetsImage() string {
-	if e.testAssetsImageRef != "" {
-		return e.testAssetsImageRef
-	}
-	return builder.TestAssetsImageTag(e.kv.AssetsRelease())
-}
-
-// DevelopmentRevision returns the resolved OCI revision for dev/dev-ee aliases.
-func (e *Environment) DevelopmentRevision() string {
-	return e.developmentRevision
-}
-
-// kongImage returns the image to use for all Kong containers (migrations, tests, shell).
-// Always the test image so busted is available.
-func (e *Environment) kongImage(ctx context.Context) (string, error) {
-	_, testImg, err := e.ResolveTestImageRefs(ctx)
-	if err != nil {
-		return "", err
-	}
-	return testImg, nil
+// kongImage returns the image to use for all Kong containers (migrations,
+// tests, shell). Always the test image so busted is available.
+func (e *Environment) kongImage() string {
+	return e.ResolveTestImage()
 }
 
 func (e *Environment) pullImage(ctx context.Context, ref string) error {
@@ -1431,4 +1382,121 @@ func ListRunningEnvironments(ctx context.Context, cli *dockerclient.Client) ([]s
 		}
 	}
 	return names, nil
+}
+
+// LegacyOrphan describes a docker resource left behind by an older koda
+// release (pre BuildSpec naming). It is reported by FindLegacyOrphans so
+// `koda cache orphans` can offer to clean them up.
+type LegacyOrphan struct {
+	Kind string // "image" | "container" | "volume" | "network"
+	Name string
+	ID   string
+}
+
+// FindLegacyOrphans enumerates docker resources whose names match the
+// pre-BuildSpec koda naming scheme but no longer follow the current one. It
+// is intentionally conservative: only resources clearly named `koda-...` and
+// not matching the current `koda-<buildSpec>-` prefix are reported. Resources
+// belonging to the current BuildSpec are never returned even if cold.
+func FindLegacyOrphans(ctx context.Context, cli *dockerclient.Client) ([]LegacyOrphan, error) {
+	current := NamespacePrefix()
+	legacy := LegacyNamespacePrefix()
+	var out []LegacyOrphan
+
+	images, err := cli.ImageList(ctx, image.ListOptions{All: true})
+	if err != nil {
+		return nil, fmt.Errorf("listing images: %w", err)
+	}
+	for _, img := range images {
+		for _, tag := range img.RepoTags {
+			if isLegacyKodaImageTag(tag, current) {
+				out = append(out, LegacyOrphan{Kind: "image", Name: tag, ID: img.ID})
+			}
+		}
+	}
+
+	ctrs, err := cli.ContainerList(ctx, container.ListOptions{All: true})
+	if err != nil {
+		return nil, fmt.Errorf("listing containers: %w", err)
+	}
+	for _, ctr := range ctrs {
+		for _, n := range ctr.Names {
+			name := strings.TrimPrefix(n, "/")
+			if strings.HasPrefix(name, legacy) && !strings.HasPrefix(name, current) {
+				out = append(out, LegacyOrphan{Kind: "container", Name: name, ID: ctr.ID})
+				break
+			}
+		}
+	}
+
+	vols, err := cli.VolumeList(ctx, dockervolume.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("listing volumes: %w", err)
+	}
+	for _, v := range vols.Volumes {
+		if v == nil {
+			continue
+		}
+		if strings.HasPrefix(v.Name, legacy) && !strings.HasPrefix(v.Name, current) {
+			out = append(out, LegacyOrphan{Kind: "volume", Name: v.Name})
+		}
+	}
+
+	nets, err := cli.NetworkList(ctx, dockertypes.NetworkListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("listing networks: %w", err)
+	}
+	for _, nw := range nets {
+		if strings.HasPrefix(nw.Name, legacy) && !strings.HasPrefix(nw.Name, current) {
+			out = append(out, LegacyOrphan{Kind: "network", Name: nw.Name, ID: nw.ID})
+		}
+	}
+
+	return out, nil
+}
+
+// PruneLegacyOrphans removes every orphan returned by FindLegacyOrphans.
+// Errors are logged at warn level and the function continues so a single
+// missing resource does not block the rest of the cleanup. Returns the slice
+// of orphans that were successfully removed.
+func PruneLegacyOrphans(ctx context.Context, cli *dockerclient.Client, orphans []LegacyOrphan) []LegacyOrphan {
+	var removed []LegacyOrphan
+	for _, o := range orphans {
+		var err error
+		switch o.Kind {
+		case "container":
+			err = cli.ContainerRemove(ctx, o.ID, container.RemoveOptions{Force: true})
+		case "image":
+			_, err = cli.ImageRemove(ctx, o.ID, image.RemoveOptions{Force: true, PruneChildren: true})
+		case "volume":
+			err = cli.VolumeRemove(ctx, o.Name, true)
+		case "network":
+			err = cli.NetworkRemove(ctx, o.Name)
+		}
+		if err != nil {
+			if dockerclient.IsErrNotFound(err) {
+				continue
+			}
+			log.Warnf("Could not remove legacy %s %q: %v", o.Kind, o.Name, err)
+			continue
+		}
+		removed = append(removed, o)
+	}
+	return removed
+}
+
+// isLegacyKodaImageTag returns true for image tags produced by older koda
+// releases (pre BuildSpec naming): `koda/kong*` or `koda/<repo>:<tag>-test`.
+// Tags belonging to the current BuildSpec (`koda-<spec>-...`) are excluded.
+func isLegacyKodaImageTag(tag, currentPrefix string) bool {
+	if strings.HasPrefix(tag, currentPrefix) {
+		return false
+	}
+	if strings.HasPrefix(tag, "koda/") && strings.HasSuffix(tag, "-test") {
+		return true
+	}
+	if strings.HasPrefix(tag, "koda-") && !strings.HasPrefix(tag, currentPrefix) {
+		return true
+	}
+	return false
 }

@@ -1,42 +1,121 @@
 package builder
 
 import (
-	"errors"
+	"bytes"
 	"fmt"
+	"io"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/kong/koda/internal/buildinfo"
 )
 
-func TestPongoRetryHintForMissingTestAssets(t *testing.T) {
-	version := "test-version"
-	testAssetsImage := TestAssetsImageTag(version)
-	err := fmt.Errorf("failed to resolve reference \"docker.io/%s\": failed to do request: Head \"https://registry-1.docker.io/v2/kong/kong-test-assets/manifests/%s\": EOF", testAssetsImage, version)
-
-	hint := pongoRetryHint(err, testAssetsImage)
-	want := fmt.Sprintf("try `koda build --pongo --kong-version %s` to build the local %s image, then retry", version, testAssetsImage)
-	if hint != want {
-		t.Fatalf("unexpected hint\nwant: %q\n got: %q", want, hint)
+func TestTestImageTagOSS(t *testing.T) {
+	got := TestImageTag("oss", "3.7.1")
+	want := "koda-" + buildinfo.BuildSpec + "-ce:3.7.1"
+	if got != want {
+		t.Errorf("TestImageTag(oss, 3.7.1) = %q, want %q", got, want)
 	}
 }
 
-func TestPongoRetryHintIgnoresUnrelatedErrors(t *testing.T) {
-	err := errors.New("build context canceled")
-	testAssetsImage := TestAssetsImageTag("test-version")
-
-	hint := pongoRetryHint(err, testAssetsImage)
-	if hint != "" {
-		t.Fatalf("expected no hint, got %q", hint)
+func TestTestImageTagEnterprise(t *testing.T) {
+	got := TestImageTag("enterprise", "3.7.1.0")
+	want := "koda-" + buildinfo.BuildSpec + "-ee:3.7.1.0"
+	if got != want {
+		t.Errorf("TestImageTag(enterprise, 3.7.1.0) = %q, want %q", got, want)
 	}
 }
 
-func TestDevelopmentImageTagsIncludeRevision(t *testing.T) {
-	revision := "ABCDEF1234567890"
-	testImage := TestImageTagWithVariant("kong/kong:master-ubuntu", revision)
-	if testImage != "koda/kong:master-ubuntu-abcdef1234567890-test" {
-		t.Fatalf("unexpected development test image tag: %q", testImage)
+func TestTestImageTagDevAlias(t *testing.T) {
+	got := TestImageTag("enterprise", "dev-ee")
+	want := "koda-" + buildinfo.BuildSpec + "-ee:dev-ee"
+	if got != want {
+		t.Errorf("TestImageTag(enterprise, dev-ee) = %q, want %q", got, want)
+	}
+}
+
+func TestTestImageTagSanitisesInvalidTagChars(t *testing.T) {
+	got := TestImageTag("oss", "3.9.0+nightly/bad")
+	want := "koda-" + buildinfo.BuildSpec + "-ce:3.9.0-nightly-bad"
+	if got != want {
+		t.Errorf("TestImageTag with invalid chars = %q, want %q", got, want)
+	}
+}
+
+func TestTestImageTagEmptyVersionFallsBackToUnknown(t *testing.T) {
+	got := TestImageTag("oss", "")
+	want := "koda-" + buildinfo.BuildSpec + "-ce:unknown"
+	if got != want {
+		t.Errorf("TestImageTag(oss, \"\") = %q, want %q", got, want)
+	}
+}
+
+func TestImagePrefixMatchesEveryEdition(t *testing.T) {
+	prefix := ImagePrefix()
+	for _, edition := range []string{"oss", "enterprise"} {
+		img := TestImageTag(edition, "3.9.0")
+		if !strings.HasPrefix(img, prefix) {
+			t.Errorf("image %q does not start with prefix %q", img, prefix)
+		}
+	}
+}
+
+func TestStreamBuildOutputShowsVisibleProgress(t *testing.T) {
+	body := strings.NewReader(strings.Join([]string{
+		`{"stream":"Step 1/2 : FROM kong\\n"}`,
+		`{"status":"Downloading","id":"layer-1","progress":"[====>  ] 10MB/20MB"}`,
+		`{"stream":" ---> using cache\\n"}`,
+	}, "\n"))
+
+	var out bytes.Buffer
+	if err := streamBuildOutputWithProgress(body, &out, time.Hour); err != nil {
+		t.Fatalf("streamBuildOutputWithProgress: %v", err)
 	}
 
-	testAssetsImage := DevelopmentTestAssetsImageTag("dev", revision)
-	if testAssetsImage != "kong/kong-test-assets:dev-abcdef1234567890" {
-		t.Fatalf("unexpected development test-assets tag: %q", testAssetsImage)
+	got := out.String()
+	for _, want := range []string{
+		"Step 1/2 : FROM kong",
+		"layer-1 Downloading [====>  ] 10MB/20MB",
+		"---> using cache",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected output to contain %q, got %q", want, got)
+		}
+	}
+}
+
+func TestStreamBuildOutputReturnsDockerError(t *testing.T) {
+	body := strings.NewReader(`{"error":"build failed"}`)
+	var out bytes.Buffer
+	err := streamBuildOutputWithProgress(body, &out, time.Hour)
+	if err == nil || err.Error() != "build failed" {
+		t.Fatalf("expected build failed error, got %v", err)
+	}
+}
+
+func TestStreamBuildOutputEmitsHeartbeatWhileSilent(t *testing.T) {
+	reader, writer := io.Pipe()
+	var out bytes.Buffer
+	done := make(chan error, 1)
+
+	go func() {
+		done <- streamBuildOutputWithProgress(reader, &out, 10*time.Millisecond)
+	}()
+
+	if _, err := fmt.Fprintln(writer, `{"stream":"Step 1/1 : RUN make install\n"}`); err != nil {
+		t.Fatalf("writing build stream: %v", err)
+	}
+	time.Sleep(35 * time.Millisecond)
+	if err := writer.Close(); err != nil {
+		t.Fatalf("closing build stream: %v", err)
+	}
+
+	if err := <-done; err != nil {
+		t.Fatalf("streamBuildOutputWithProgress: %v", err)
+	}
+
+	if !strings.Contains(out.String(), "still building: Step 1/1 : RUN make install") {
+		t.Fatalf("expected heartbeat in output, got %q", out.String())
 	}
 }

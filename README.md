@@ -13,6 +13,7 @@ Koda is a Go-based workbench for Kong plugin development. It follows the same co
 - [Version and edition selection](#version-and-edition-selection)
 - [Custom Kong images](#custom-kong-images)
 - [Test dependencies and custom services](#test-dependencies-and-custom-services)
+- [Spec assets and cache](#spec-assets-and-cache)
 - [Debugging](#debugging)
 - [Using Koda in kong-ee](#using-koda-in-kong-ee)
 - [Windows](#windows)
@@ -127,6 +128,9 @@ Common inputs:
 | `--edition`, `gateway.edition` | `oss` or `enterprise` |
 | `--kong-image`, `KONG_IMAGE` | custom Kong base image |
 | `KONG_LICENSE_DATA`, `gateway.license_path`, `gateway.license_data` | Enterprise license |
+| `KODA_KONG_SOURCE_DIR` | Local OSS Kong checkout used by asset auto-detection |
+| `KODA_KONG_EE_SOURCE_DIR` | Local Kong Enterprise checkout used by asset auto-detection |
+| `KODA_CACHE_DIR` | Override the host-side asset cache root |
 
 ## Command reference
 
@@ -138,6 +142,11 @@ Global flags:
   --kong-version       Kong version or alias
   --kong-image         custom Kong base image
   --edition            oss or enterprise
+  --assets             shortcut: <source>[@<ref>] (e.g. pongo, pongo@master,
+                       local@release/3.9.1.x); mutually exclusive with --assets-source
+  --assets-source      long form: registry | pongo | local
+  --assets-ref         ref (branch/tag/commit) for pongo / local sources
+  --assets-path        local Kong checkout path for the local source
   -v, --verbose        debug logging
   --no-color           disable ANSI colour output
 ```
@@ -157,7 +166,7 @@ Environment actions:
 | Command | Description |
 |------|------|
 | `koda doctor` | Check Docker, config loading, and version resolution |
-| `koda build [--force|-f] [--dockerfile PATH] [--no-cache] [--pongo]` | Build or rebuild the test image |
+| `koda build [--force|-f] [--dockerfile PATH] [--no-cache]` | Build or rebuild the test image |
 | `koda up` | Start the environment |
 | `koda down` | Stop and remove containers, network, and runtime volume |
 
@@ -165,6 +174,10 @@ Maintenance:
 
 | Command | Description |
 |------|------|
+| `koda cache list` | List cached spec-asset entries |
+| `koda cache clear [--kong-version V] [--source S] [--yes]` | Remove cached spec-asset entries |
+| `koda cache path` | Print the cache root directory |
+| `koda cache orphans [--prune] [--yes]` | Show / remove docker resources left over from older koda releases |
 | `koda completion <bash|zsh|fish|powershell>` | Generate shell completion |
 | `koda version` | Print Koda version |
 
@@ -179,6 +192,9 @@ koda build --dockerfile ./Dockerfile.test --no-cache
 
 # build against OSS development image
 koda build --kong-version dev
+
+# run tests; image is auto-built once if missing
+koda run
 
 # matrix test
 koda test run --matrix
@@ -196,7 +212,17 @@ koda tail -f /kong/servroot/logs/access.log
 koda tail -f '/kong/servroot/logs/*'
 ```
 
-Use `koda build --force` when you need a rebuild. `koda up` does not have a `--rebuild` flag.
+Use `koda build --force` when you need to rebuild the image. To refresh spec assets independently, run `koda cache clear` then `koda up`. `koda up` does not have a `--rebuild` flag — use `koda build`.
+
+### Image and container naming
+
+`koda build` produces a docker image with the following format:
+
+```text
+koda-<buildSpec>-<edition>:<kongVersion>
+```
+
+For example `koda-b1-ee:3.9.1.0` (enterprise) or `koda-b1-ce:3.9.0` (oss). `<buildSpec>` is an internal version of the koda build recipe — bug-fix releases of the koda CLI do not bump it, so upgrading the CLI does not invalidate your cached test images. Every docker resource (network, containers, volumes) created by koda is also prefixed with `koda-<buildSpec>-`. To find resources left over from older koda releases, run `koda cache orphans`.
 
 ## Migrating from Pongo
 
@@ -255,15 +281,11 @@ koda run --kong-image my-kong-image:dev --edition oss
 
 Image handling:
 
-- released image: Koda probes the image to discover the effective Kong version and selects matching helpers and test assets
-- `dev` and `dev-ee`: Koda reads `org.opencontainers.image.revision` and builds commit-matched development assets
-- `dev-ee`: requires a local `kong-ee` checkout, auto-detected or provided with `KODA_KONG_EE_SOURCE_DIR`
+- released image: Koda probes the image to discover the effective Kong version and uses the auto-detected asset source (see [Spec assets and cache](#spec-assets-and-cache)) — `pongo` by default, or `kong/kong-test-assets:<version>` when `--assets registry` is set
+- `dev` and `dev-ee`: Koda reads `org.opencontainers.image.revision` and auto-pins a matching git ref for the local Kong / kong-ee checkout
+- `dev-ee`: requires a local `kong-ee` checkout via `assets.path` or `KODA_KONG_EE_SOURCE_DIR`
 
-Build test assets from the upstream `kong-pongo` sources:
-
-```bash
-koda build --pongo
-```
+To switch the spec-asset source explicitly, set `assets.source` in `koda.yaml` or pass `--assets` / `--assets-source` on the CLI — see [Spec assets and cache](#spec-assets-and-cache).
 
 ## Test dependencies and custom services
 
@@ -296,6 +318,89 @@ services:
 Each `services.custom.<name>` entry is passed through to `docker compose` as a standard Compose service definition. Use normal Compose service fields such as `image`, `build`, `command`, `environment`, `volumes`, `ports`, `restart`, `healthcheck`, and `networks`.
 
 Use `${KODA_PROJECT}` for host-side paths inside `volumes`; plain relative paths are not rewritten to the plugin root.
+
+## Spec assets and cache
+
+The Kong spec tree (`helpers`, `fixtures`, `bin/busted`) is not baked into the test image. Koda materializes it into a host-side cache at runtime and bind-mounts it at `/kong` inside containers. This keeps the test image small, makes it easy to swap which spec sources you test against, and lets you edit a local Kong checkout and rerun tests without rebuilding.
+
+Sources (set `assets.source` in `koda.yaml` or pass `--assets` / `--assets-source`):
+
+| Source | Description | Required fields |
+|------|------|------|
+| `pongo` (default for released versions) | Download `kong-pongo` at a given ref and use its bundled `kong-versions/<v>/kong/` tree | `ref` (optional, defaults to `master`) |
+| `registry` | Pull `kong/kong-test-assets:<version>` from a Docker registry and extract `/kong` | — |
+| `local` | A Kong source checkout. The mode is picked from whether `ref` / `path` are set; see the table below | varies by mode |
+
+`local` has four sub-modes, picked from the (`path`, `ref`) matrix:
+
+| `path` | `ref` | Mode | What koda does |
+|---|---|---|---|
+| set | set | `snapshot` | `git archive <ref>` from the checkout, frozen content |
+| set | — | `live` | Walk the worktree on every `koda run`, apply the selector, re-sync the assets volume so saves are picked up |
+| — | set | `remote` | OSS only — pull `codeload.github.com/Kong/kong/tar.gz/<ref>`. Enterprise (`kong-ee`) errors fast because codeload requires auth |
+| — | — | `auto` | Probe `KODA_KONG[_EE]_SOURCE_DIR` / `<project>/../{kong,kong-ee}/.git` by edition, then fall through to `live` |
+
+**Auto-detection priority** when `assets.source` is unset and no `--assets` / `--assets-source` flag is given (highest first):
+
+1. `gateway.version: dev` → `local` snapshot, ref auto-pinned to the dev image's `org.opencontainers.image.revision` label. Path comes from `KODA_KONG_SOURCE_DIR` or `<project>/../kong`.
+2. `gateway.version: dev-ee` → `local` snapshot, same auto-pin. Path comes from `KODA_KONG_EE_SOURCE_DIR` or `<project>/../kong-ee`.
+3. A sibling Kong checkout (env var or `<project>/../{kong,kong-ee}`) when `assets.ref` is set → `local` snapshot against that checkout.
+4. Otherwise → `pongo` at `master`.
+
+`registry` is supported but is never the silent default — set it explicitly when you want to pin to a pre-built `kong/kong-test-assets:<version>` image. The selected source/mode is logged at the start of every `koda build` / `koda run` so you can verify which path koda picked.
+
+Example: pin spec assets to the kong-pongo `master` branch.
+
+```yaml
+assets:
+  source: pongo
+  ref: master
+```
+
+Example: develop spec changes against a local Kong checkout with live edits.
+
+```yaml
+assets:
+  source: local
+  path: ../kong            # ref left unset → live mode
+```
+
+Example: kong-ee CI testing the exact commit under build.
+
+```yaml
+assets:
+  source: local
+  ref: a1b2c3d4e5f6         # together with path → snapshot mode
+  path: /home/runner/work/kong-ee/kong-ee
+```
+
+CLI overrides take precedence over `koda.yaml`:
+
+```bash
+# Shortcut form
+koda run --assets pongo@master
+koda run --assets local@release/3.9.1.x --assets-path ../kong-ee
+
+# Long form (still supported; mutually exclusive with --assets)
+koda run --assets-source pongo --assets-ref master
+koda run --assets-source local --assets-path ../kong
+```
+
+When `gateway.version` is `dev` or `dev-ee` and `assets.source` is not set, Koda picks `local` automatically and auto-pins `assets.ref` to the dev image's `org.opencontainers.image.revision` label, so the spec tree always matches the binary in the base image. For released versions, Koda promotes a sibling `kong-ee` / `kong` checkout to `local` (snapshot) when `assets.ref` is set and falls back to `pongo` otherwise — see the auto-detection priority above.
+
+### Cache management
+
+Cache entries are keyed by Kong version, source, and ref. They live under `$XDG_CACHE_HOME/koda/assets` on Linux/macOS (`%LOCALAPPDATA%\koda\assets` on Windows), or under `$KODA_CACHE_DIR/assets` when set.
+
+```bash
+koda cache list                          # show every cached entry
+koda cache clear --kong-version 3.9.0    # remove a specific version
+koda cache clear --source pongo          # remove every pongo entry (registry | pongo | local)
+koda cache clear --yes                   # wipe the whole cache
+koda cache path                          # print the cache root directory
+koda cache orphans                       # list docker resources from older koda releases
+koda cache orphans --prune --yes         # remove them after confirmation
+```
 
 ## Debugging
 
@@ -452,6 +557,11 @@ gateway:
   version: "3.9.x"         # OSS: 3-part; Enterprise: 4-part; also dev/dev-ee
   edition: "oss"           # optional when version already implies the edition
 
+assets:
+  source: "pongo"          # pongo (default) | registry | local
+  # ref: "master"          # git ref for pongo / local (snapshot or remote mode)
+  # path: "../kong"        # local Kong checkout path (local source only)
+
 compatibility:
   min_version: "2.8.0"     # used by koda test run --matrix
 
@@ -506,6 +616,7 @@ Koda injects two variables into that compose run:
 |------|------|
 | `KODA_PROJECT` | Plugin project directory, used when `-C` is not provided |
 | `KODA_VERSIONS_DIR` | Override path to an external `versions/` directory |
+| `KODA_CACHE_DIR` | Override the spec-assets cache root (defaults to XDG cache) |
 | `KODA_KONG_EE_SOURCE_DIR` | Local `kong-ee` checkout for `dev-ee` workflows |
 | `KONG_IMAGE` | Custom Kong base image, equivalent to `--kong-image` |
 | `KONG_LICENSE_DATA` | Enterprise license data |

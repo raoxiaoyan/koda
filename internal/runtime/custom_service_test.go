@@ -20,7 +20,7 @@ func TestExpandCustomServiceValueUsesProjectPathForKodaProject(t *testing.T) {
 
 func TestCustomComposeSpecInjectsNamespaceNetworkByDefault(t *testing.T) {
 	env := &Environment{
-		ns: Namespace{Base: "koda-6888bb17-3.9.0"},
+		ns: Namespace{Base: "koda-b1-6888bb17-ce-3.9.0"},
 		cfg: &config.ProjectConfig{
 			Services: config.ServicesConfig{
 				CustomCompose: map[string]any{
@@ -46,7 +46,7 @@ func TestCustomComposeSpecInjectsNamespaceNetworkByDefault(t *testing.T) {
 		t.Fatalf("expected ocspserver mapping, got %T", services["ocspserver"])
 	}
 	networks, ok := service["networks"].([]any)
-	if !ok || len(networks) != 1 || networks[0] != "koda-6888bb17-3.9.0" {
+	if !ok || len(networks) != 1 || networks[0] != "koda-b1-6888bb17-ce-3.9.0" {
 		t.Fatalf("unexpected service networks: %#v", service["networks"])
 	}
 
@@ -54,14 +54,14 @@ func TestCustomComposeSpecInjectsNamespaceNetworkByDefault(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected top-level networks mapping, got %T", spec["networks"])
 	}
-	if _, ok := networkDefs["koda-6888bb17-3.9.0"]; !ok {
+	if _, ok := networkDefs["koda-b1-6888bb17-ce-3.9.0"]; !ok {
 		t.Fatalf("expected namespace network definition, got %#v", networkDefs)
 	}
 }
 
 func TestComposeProjectNameSanitizesNamespace(t *testing.T) {
-	env := &Environment{ns: Namespace{Base: "Koda-6888BB17-3.9.0"}}
-	if got, want := env.composeProjectName(), "koda-6888bb17-3-9-0"; got != want {
+	env := &Environment{ns: Namespace{Base: "Koda-B1-6888BB17-CE-3.9.0"}}
+	if got, want := env.composeProjectName(), "koda-b1-6888bb17-ce-3-9-0"; got != want {
 		t.Fatalf("expected %q, got %q", want, got)
 	}
 }

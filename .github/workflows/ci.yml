@@ -60,11 +60,76 @@ jobs:
       - name: Smoke doctor
         run: ./bin/koda doctor -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0
 
-      - name: Smoke build
-        run: ./bin/koda build --pongo -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0
+      - name: Cache path before build
+        run: |
+          set -euo pipefail
+          path="$(./bin/koda cache path)"
+          test -n "$path"
+          echo "Cache root: $path"
 
-      - name: Smoke up
-        run: ./bin/koda up -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0
+      - name: Cache list is empty before any run
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./bin/koda cache list | tee /tmp/cache-list-pre.txt
+          grep -q '(empty)' /tmp/cache-list-pre.txt
+
+      - name: Smoke build
+        run: ./bin/koda build -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0
+
+      - name: Verify built image uses the koda-<buildSpec>-<edition>:<kongVersion> scheme
+        shell: bash
+        run: |
+          set -euo pipefail
+          tags="$(docker image ls --format '{{.Repository}}:{{.Tag}}')"
+          echo "$tags"
+          echo "$tags" | grep -E '^koda-[A-Za-z0-9._-]+-ce:3\.9\.0$'
+
+      - name: Smoke up (with --assets shortcut: pongo@master)
+        run: ./bin/koda up -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0 --assets pongo@master
+
+      - name: Reject --assets + --assets-source mutex violation
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ./bin/koda up -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0 \
+              --assets pongo --assets-source pongo 2>/tmp/assets-mutex.txt; then
+            echo "expected non-zero exit when --assets and --assets-source are both set" >&2
+            exit 1
+          fi
+          grep -q 'mutually exclusive' /tmp/assets-mutex.txt
+
+      - name: Reject retired source name 'dir'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ./bin/koda up -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0 \
+              --assets-source dir --assets-path "$PWD/fixtures/cli-smoke-plugin" 2>/tmp/assets-legacy.txt; then
+            echo "expected non-zero exit for retired source 'dir'" >&2
+            exit 1
+          fi
+          grep -q 'invalid assets source' /tmp/assets-legacy.txt
+
+      - name: Reject kong-ee remote (ref only, no path)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ./bin/koda up -C "$PWD/fixtures/cli-smoke-plugin" --edition enterprise --kong-version 3.9.1.0 \
+              --assets local@release/3.9.1.x 2>/tmp/assets-eeremote.txt; then
+            echo "expected non-zero exit when kong-ee remote is attempted without a local checkout" >&2
+            exit 1
+          fi
+          grep -q 'local checkout' /tmp/assets-eeremote.txt
+
+      - name: Cache list shows pongo entry for the 3.9.0 assets release
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected_assets_version="$(awk -F'"' '/^assets_version:/ {print $2}' versions/3.9.0.yaml)"
+          expected_assets_version="${expected_assets_version:-3.9.0}"
+          ./bin/koda cache list | tee /tmp/cache-list-post.txt
+          grep -q "$expected_assets_version" /tmp/cache-list-post.txt
+          grep -q 'pongo' /tmp/cache-list-post.txt
 
       - name: Smoke tail
         shell: bash
@@ -81,6 +146,78 @@ jobs:
 
       - name: Smoke test run
         run: ./bin/koda test run -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0 -- --output=gtest spec/01-smoke_spec.lua
+
+      - name: Cache clear with --kong-version filter (no-op for unseen version)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./bin/koda cache clear --yes --kong-version 9.9.9 | tee /tmp/cache-clear-filter.txt
+          grep -q 'No matching cache entries' /tmp/cache-clear-filter.txt
+
+      - name: Cache clear rejects invalid --source
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ./bin/koda cache clear --yes --source bogus 2>/tmp/cache-clear-bad.txt; then
+            echo "expected non-zero exit for invalid --source" >&2
+            exit 1
+          fi
+          grep -q 'invalid --source' /tmp/cache-clear-bad.txt
+
+      - name: Cache clear --yes wipes all entries
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./bin/koda cache clear --yes | tee /tmp/cache-clear-all.txt
+          ./bin/koda cache list | tee /tmp/cache-list-final.txt
+          grep -q '(empty)' /tmp/cache-list-final.txt
+
+      - name: Smoke up with no assets flags (default auto-detection picks pongo)
+        run: ./bin/koda up -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0
+
+      - name: Default auto-detection populated a pongo cache entry
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./bin/koda cache list | tee /tmp/cache-list-default.txt
+          grep -q 'pongo' /tmp/cache-list-default.txt
+
+      - name: Smoke down (default-source run)
+        if: always()
+        run: ./bin/koda down -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0
+
+      - name: Stage a Kong-shaped worktree for local:live smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          live_root="$(mktemp -d)"
+          mkdir -p "$live_root/spec" "$live_root/bin"
+          printf '#!/bin/sh\nexit 0\n' > "$live_root/bin/busted"
+          chmod +x "$live_root/bin/busted"
+          printf 'all:\n\t@true\n' > "$live_root/Makefile"
+          printf 'return {}\n' > "$live_root/spec/helpers.lua"
+          echo "KODA_LIVE_ROOT=$live_root" >> "$GITHUB_ENV"
+
+      - name: Smoke up with --assets local --assets-path (live mode)
+        run: ./bin/koda up -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0 --assets local --assets-path "$KODA_LIVE_ROOT"
+
+      - name: Cache list shows a local entry after live materialize
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./bin/koda cache list | tee /tmp/cache-list-live.txt
+          grep -q 'local' /tmp/cache-list-live.txt
+
+      - name: Smoke down (live-mode run)
+        if: always()
+        run: ./bin/koda down -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0
+
+      - name: Cache orphans reports nothing on a fresh build
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./bin/koda cache orphans | tee /tmp/orphans.txt
+          grep -q 'No legacy koda resources found' /tmp/orphans.txt
 
   custom-service-smoke:
     runs-on: ubuntu-latest
@@ -99,10 +236,10 @@ jobs:
         run: go build -o ./bin/koda ./cmd/koda
 
       - name: Custom service build
-        run: ./bin/koda build --pongo -C "$PWD/fixtures/custom-service-compose-plugin" --edition oss --kong-version 3.9.0
+        run: ./bin/koda build -C "$PWD/fixtures/custom-service-compose-plugin" --edition oss --kong-version 3.9.0
 
       - name: Custom service up
-        run: ./bin/koda up -C "$PWD/fixtures/custom-service-compose-plugin" --edition oss --kong-version 3.9.0
+        run: ./bin/koda up -C "$PWD/fixtures/custom-service-compose-plugin" --edition oss --kong-version 3.9.0 --assets pongo
 
       - name: Verify custom service container
         shell: bash

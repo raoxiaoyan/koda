@@ -54,6 +54,66 @@ func TestLoadConfigWithFallbackUsesCurrentDirectoryConfig(t *testing.T) {
 	}
 }
 
+func TestResolveAssetsFlagInputsShortcutAlone(t *testing.T) {
+	src, ref, err := resolveAssetsFlagInputs("pongo@master", "", "")
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	if src != "pongo" || ref != "master" {
+		t.Errorf("got (%q, %q)", src, ref)
+	}
+}
+
+func TestResolveAssetsFlagInputsLongFormAlone(t *testing.T) {
+	src, ref, err := resolveAssetsFlagInputs("", "registry", "")
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	if src != "registry" || ref != "" {
+		t.Errorf("got (%q, %q)", src, ref)
+	}
+}
+
+func TestResolveAssetsFlagInputsLongRefWithoutSource(t *testing.T) {
+	// CI users sometimes pass only --assets-ref so the koda.yaml source wins
+	// but the ref is overridden from a commit SHA.
+	src, ref, err := resolveAssetsFlagInputs("", "", "abc123")
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	if src != "" || ref != "abc123" {
+		t.Errorf("got (%q, %q)", src, ref)
+	}
+}
+
+func TestResolveAssetsFlagInputsShortcutWithLongRefWhenShortcutHasNoRef(t *testing.T) {
+	src, ref, err := resolveAssetsFlagInputs("local", "", "abc123")
+	if err != nil {
+		t.Fatalf("err: %v", err)
+	}
+	if src != "local" || ref != "abc123" {
+		t.Errorf("got (%q, %q)", src, ref)
+	}
+}
+
+func TestResolveAssetsFlagInputsRejectsBothShortcutAndLongSource(t *testing.T) {
+	if _, _, err := resolveAssetsFlagInputs("pongo", "registry", ""); err == nil {
+		t.Error("expected mutex error for --assets vs --assets-source")
+	}
+}
+
+func TestResolveAssetsFlagInputsRejectsShortcutRefWithLongRef(t *testing.T) {
+	if _, _, err := resolveAssetsFlagInputs("pongo@master", "", "other"); err == nil {
+		t.Error("expected mutex error for --assets <s>@<r> vs --assets-ref")
+	}
+}
+
+func TestResolveAssetsFlagInputsRejectsUnknownSource(t *testing.T) {
+	if _, _, err := resolveAssetsFlagInputs("dir", "", ""); err == nil {
+		t.Error("expected unknown source 'dir' to be rejected")
+	}
+}
+
 func TestLoadConfigWithFallbackPrefersProjectConfig(t *testing.T) {
 	projectDir := t.TempDir()
 	cwdDir := t.TempDir()

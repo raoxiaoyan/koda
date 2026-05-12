@@ -26,12 +26,16 @@ import (
 // ── Global flags ────────────────────────────────────────────────────────────
 
 var (
-	flagKongVersion string
-	flagKongImage   string
-	flagEdition     string
-	flagProject     string
-	flagVerbose     bool
-	flagNoColor     bool
+	flagKongVersion  string
+	flagKongImage    string
+	flagEdition      string
+	flagProject      string
+	flagVerbose      bool
+	flagNoColor      bool
+	flagAssets       string // shortcut: <source>[@<ref>]
+	flagAssetsSource string
+	flagAssetsRef    string
+	flagAssetsPath   string
 )
 
 func main() {
@@ -55,6 +59,10 @@ concurrent matrix testing, and a first-class developer experience.`,
 	root.PersistentFlags().StringVarP(&flagProject, "project", "C", "", "Plugin project directory (default: $KODA_PROJECT or CWD)")
 	root.PersistentFlags().BoolVarP(&flagVerbose, "verbose", "v", false, "Verbose output (charmbracelet/log debug level)")
 	root.PersistentFlags().BoolVar(&flagNoColor, "no-color", false, "Disable ANSI colour output")
+	root.PersistentFlags().StringVar(&flagAssets, "assets", "", "Where to materialize /kong spec assets, in shortcut form: <source>[@<ref>] (e.g. pongo, pongo@master, local@release/3.9.1.x). Mutually exclusive with --assets-source.")
+	root.PersistentFlags().StringVar(&flagAssetsSource, "assets-source", "", "Long form of --assets: registry | pongo | local. Cannot be combined with --assets.")
+	root.PersistentFlags().StringVar(&flagAssetsRef, "assets-ref", "", "Ref (branch/tag/commit) for pongo / local sources. Cannot be combined with --assets <source>@<ref>.")
+	root.PersistentFlags().StringVar(&flagAssetsPath, "assets-path", "", "Local Kong checkout path for the local source")
 
 	root.AddCommand(
 		newUpCmd(),
@@ -65,6 +73,7 @@ concurrent matrix testing, and a first-class developer experience.`,
 		newMatrixCmd(),
 		newDoctorCmd(),
 		newBuildCmd(),
+		newCacheCmd(),
 		newInitCmd(),
 		newVersionCmd(),
 	)
@@ -73,6 +82,36 @@ concurrent matrix testing, and a first-class developer experience.`,
 		log.Errorf("%v", err)
 		os.Exit(1)
 	}
+}
+
+// resolveAssetsFlagInputs reconciles the --assets shortcut with the long-form
+// --assets-source / --assets-ref flags. It returns the values that should be
+// merged into cfg.Assets (path is independent and applied directly by the
+// caller). The two surfaces are mutually exclusive:
+//
+//   - --assets and --assets-source cannot both be set
+//   - --assets <source>@<ref> and --assets-ref cannot both be set
+//
+// An empty shortcut leaves the long-form flags alone so users can still drive
+// koda the old way.
+func resolveAssetsFlagInputs(shortcut, longSource, longRef string) (string, string, error) {
+	if strings.TrimSpace(shortcut) == "" {
+		return longSource, longRef, nil
+	}
+	if strings.TrimSpace(longSource) != "" {
+		return "", "", fmt.Errorf("--assets and --assets-source are mutually exclusive; pick one")
+	}
+	source, ref, err := config.ParseAssetsShortcut(shortcut)
+	if err != nil {
+		return "", "", err
+	}
+	if ref != "" && strings.TrimSpace(longRef) != "" {
+		return "", "", fmt.Errorf("--assets %q already pins ref %q; do not also pass --assets-ref", shortcut, ref)
+	}
+	if ref == "" {
+		ref = longRef
+	}
+	return source, ref, nil
 }
 
 // ── Shared setup ────────────────────────────────────────────────────────────
@@ -134,6 +173,14 @@ func setup() (*env, error) {
 	}
 
 	config.ApplyFlags(cfg, flagKongVersion, flagEdition, flagKongImage, 0)
+	assetsSource, assetsRef, err := resolveAssetsFlagInputs(flagAssets, flagAssetsSource, flagAssetsRef)
+	if err != nil {
+		return nil, err
+	}
+	config.ApplyAssetsFlags(cfg, assetsSource, assetsRef, flagAssetsPath)
+	if err := config.ValidateAssetsSource(cfg.Assets.Source); err != nil {
+		return nil, err
+	}
 
 	// Resolve versions dir: env KODA_VERSIONS_DIR > koda.yaml koda_versions_dir > auto-detect > embedded
 	versionsDir := os.Getenv("KODA_VERSIONS_DIR")
@@ -346,11 +393,11 @@ func resolveGatewayLicense(cfg *config.ProjectConfig) string {
 }
 
 func (e *env) makeNS(kv *versions.KongVersion) runtime.Namespace {
-	return runtime.NewNamespace(e.projectPath, kv.Version)
+	return runtime.NewNamespace(e.projectPath, e.cfg.Gateway.Edition, kv.Version)
 }
 
 func (e *env) makeEnv(kv *versions.KongVersion) (*runtime.Environment, error) {
-	return runtime.NewEnvironment(e.cli, e.makeNS(kv), kv, e.cfg, e.versionsDir)
+	return runtime.NewEnvironment(e.cli, e.makeNS(kv), kv, e.cfg, e.versionsDir, e.projectPath)
 }
 
 func findVersionsDir(start string) (string, error) {
@@ -439,6 +486,12 @@ func newRunCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "run [-- busted-args...]",
 		Short: "Run plugin tests (busted via resty) inside the Kong container",
+		Long: `Run plugin tests inside the koda test image.
+
+The test image (koda-<buildSpec>-<edition>:<kongVersion>) is built once by
+'koda build'. 'koda run' reuses that image directly. If the image is missing
+(e.g. you skipped 'koda build'), koda transparently builds it once before
+running tests so the happy path always works.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			e, err := setup()
 			if err != nil {
@@ -457,6 +510,14 @@ func newRunCmd() *cobra.Command {
 
 			if autoUp {
 				if err := env.Up(ctx, e.projectPath); err != nil {
+					log.ClassifyError(err)
+					return err
+				}
+			} else {
+				// --auto-up=false skips postgres/migrations but we still need the
+				// test image to exist — otherwise RunTests fails opaquely. Build
+				// it on the fly when absent so 'koda run' on a cold cache works.
+				if _, err := env.EnsureTestImage(ctx); err != nil {
 					log.ClassifyError(err)
 					return err
 				}
@@ -838,7 +899,6 @@ func newDoctorCmd() *cobra.Command {
 func newBuildCmd() *cobra.Command {
 	var noCache bool
 	var dockerfilePath string
-	var usePongo bool
 	var force bool
 
 	cmd := &cobra.Command{
@@ -846,24 +906,26 @@ func newBuildCmd() *cobra.Command {
 		Short: "Build (or rebuild) the Kong test image (Kong + busted)",
 		Long: `Build the koda test image for the configured Kong version.
 
-The test image is built once and cached by Docker. Use this command to:
-	- Force a rebuild after changing the Dockerfile
-	- Refresh versions/{version}/Dockerfile.test from the current template with --force when using the embedded Dockerfile
+The test image contains Kong + busted + a Lua/Rust build toolchain. It does
+NOT contain the spec tree (helpers/fixtures/bin/busted) — those are
+materialized into a host cache by koda and bind-mounted into the container at
+runtime (see koda.yaml assets section and 'koda cache' subcommands).
+
+Image naming:
+  koda-<buildSpec>-<edition>:<kongVersion>
+  e.g. koda-b1-ee:3.9.1.0 (enterprise) or koda-b1-ce:3.9.0 (oss).
+
+Use this command to:
+  - Force a rebuild after changing the Dockerfile
+  - Refresh versions/{version}/Dockerfile.test from the current template with --force
   - Use a custom Dockerfile with extra dependencies
   - Rebuild after a Kong version update
 
-Development aliases:
-	- dev/dev-ee automatically resolve the base image revision label and build commit-matched Kong dev assets
-	- dev-ee requires a local kong-ee checkout, auto-detected from common sibling paths or set via KODA_KONG_EE_SOURCE_DIR
-
 Examples:
-  koda build                                  # build with embedded Dockerfile
-	koda build --force                          # export Dockerfile and rebuild without cache
-	koda build -f                               # short form of --force
-	koda build --kong-version dev               # use Kong OSS development image + matching dev assets
-	KODA_KONG_EE_SOURCE_DIR=../kong-ee koda build --kong-version dev-ee --edition enterprise
-  koda build --pongo                          # build kong-test-assets from kong-pongo, then build test image
-  koda build --no-cache                       # force full rebuild
+  koda build                                  # build with embedded Dockerfile (cache hit if already built)
+  koda build --force                          # rebuild image without docker cache
+  koda build -f                               # short form of --force
+  koda build --no-cache                       # rebuild image without docker cache
   koda build --dockerfile ./my-Dockerfile     # use custom Dockerfile
   koda build --kong-version 3.7.1             # build for a specific version`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -889,7 +951,6 @@ Examples:
 				baseImg = kv.ImageRef(e.cfg.Gateway.Edition)
 			}
 
-			// Pull base image first
 			ctx, cancel := sigctx()
 			defer cancel()
 
@@ -898,10 +959,7 @@ Examples:
 				return fmt.Errorf("pulling base image: %w", err)
 			}
 
-			testAssetsImg, testImg, err := runtimeEnv.ResolveTestImageRefs(ctx)
-			if err != nil {
-				return fmt.Errorf("resolving test image refs: %w", err)
-			}
+			testImg := runtimeEnv.ResolveTestImage()
 
 			resolvedDockerfilePath := dockerfilePath
 			if resolvedDockerfilePath == "" {
@@ -910,44 +968,12 @@ Examples:
 
 			log.Info("Building test image",
 				"kong", kv.Version,
-				"assets", testAssetsImg,
+				"edition", e.cfg.Gateway.Edition,
 				"base", baseImg,
 				"test", testImg,
 				"no-cache", effectiveNoCache,
 				"force", force,
 			)
-
-			if kv.IsDevelopmentAlias() {
-				sourceRepo := kv.DevelopmentSourceRepo()
-				sourceDir := builder.ResolveLocalRepoDir(sourceRepo, e.projectPath, e.versionsDir)
-				if effectiveNoCache && builder.ImageExists(ctx, e.cli, testAssetsImg) {
-					log.Step("Removing cached image %s (forced rebuild)", testAssetsImg)
-					if _, err := e.cli.ImageRemove(ctx, testAssetsImg, image.RemoveOptions{Force: true}); err != nil {
-						log.Warnf("Could not remove %s: %v", testAssetsImg, err)
-					}
-				}
-				if effectiveNoCache || !builder.ImageExists(ctx, e.cli, testAssetsImg) {
-					log.Step("Building development assets image %s", testAssetsImg)
-					if err := builder.BuildDevelopmentAssetsImage(ctx, e.cli, baseImg, sourceRepo, runtimeEnv.DevelopmentRevision(), testAssetsImg, sourceDir, effectiveNoCache); err != nil {
-						log.ClassifyError(err)
-						return err
-					}
-				}
-			} else if usePongo {
-
-				if effectiveNoCache && builder.ImageExists(ctx, e.cli, testAssetsImg) {
-					log.Step("Removing cached image %s (forced rebuild)", testAssetsImg)
-					if _, err := e.cli.ImageRemove(ctx, testAssetsImg, image.RemoveOptions{Force: true}); err != nil {
-						log.Warnf("Could not remove %s: %v", testAssetsImg, err)
-					}
-				}
-
-				log.Step("Building pongo assets image %s", testAssetsImg)
-				if err := builder.BuildPongoAssetsImage(ctx, e.cli, baseImg, kv.AssetsRelease(), testAssetsImg, effectiveNoCache); err != nil {
-					log.ClassifyError(err)
-					return err
-				}
-			}
 
 			if effectiveNoCache && builder.ImageExists(ctx, e.cli, testImg) {
 				log.Step("Removing cached image %s (forced rebuild)", testImg)
@@ -956,7 +982,7 @@ Examples:
 				}
 			}
 
-			if err := builder.BuildTestImage(ctx, e.cli, baseImg, testAssetsImg, testImg, resolvedDockerfilePath, effectiveNoCache); err != nil {
+			if err := builder.BuildTestImage(ctx, e.cli, baseImg, testImg, resolvedDockerfilePath, effectiveNoCache); err != nil {
 				log.ClassifyError(err)
 				return err
 			}
@@ -968,8 +994,7 @@ Examples:
 	}
 
 	cmd.Flags().BoolVar(&noCache, "no-cache", false, "Force rebuild without using Docker layer cache")
-	cmd.Flags().BoolVarP(&force, "force", "f", false, "Force a rebuild without Docker cache; when using the embedded Dockerfile, also refresh versions/{version}/Dockerfile.test")
-	cmd.Flags().BoolVar(&usePongo, "pongo", false, "Build kong/kong-test-assets:<version> from the upstream kong-pongo repository before building the test image")
+	cmd.Flags().BoolVarP(&force, "force", "f", false, "Force a rebuild without Docker cache; also refreshes versions/{version}/Dockerfile.test")
 	cmd.Flags().StringVar(&dockerfilePath, "dockerfile", "", "Path to a custom Dockerfile (default: embedded Dockerfile.test)")
 	return cmd
 }
@@ -1011,6 +1036,16 @@ gateway:
   # edition: "oss"
   # image: "kong-ee:local"
   # license_path: "./license.json"
+
+# Where to materialize the /kong test-asset tree. Leave unset to let koda
+# pick the best source automatically (pongo for released versions, local for
+# dev / dev-ee aliases). See README "Spec assets and cache" for the full
+# priority list, and docs/design/assets-simplification.md for the local
+# behaviour matrix.
+# assets:
+#   source: "pongo"        # registry | pongo | local
+#   ref: "master"          # git ref for pongo or local snapshot/remote modes
+#   # path: "../kong"      # local Kong checkout path (local source only)
 
 services:
   postgres: true
