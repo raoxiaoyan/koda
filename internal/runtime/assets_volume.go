@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"archive/tar"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -179,79 +178,95 @@ func (e *Environment) copyAssetsToVolume(ctx context.Context) error {
 }
 
 func tarDirectory(root string) (io.ReadCloser, error) {
-	var buf bytes.Buffer
-	tw := tar.NewWriter(&buf)
-	hasServroot := false
+	if _, err := os.Stat(root); err != nil {
+		return nil, err
+	}
 
-	err := filepath.Walk(root, func(path string, info os.FileInfo, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
+	pr, pw := io.Pipe()
 
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		if rel == "." {
-			return nil
-		}
-		if rel == "servroot" {
-			hasServroot = true
+	go func() {
+		tw := tar.NewWriter(pw)
+		hasServroot := false
+
+		closeWithError := func(err error) {
+			_ = tw.Close()
+			_ = pw.CloseWithError(err)
 		}
 
-		name := filepath.ToSlash(rel)
-		linkTarget := ""
-		if info.Mode()&os.ModeSymlink != 0 {
-			linkTarget, err = os.Readlink(path)
+		err := filepath.Walk(root, func(path string, info os.FileInfo, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+
+			rel, err := filepath.Rel(root, path)
 			if err != nil {
 				return err
 			}
-		}
+			if rel == "." {
+				return nil
+			}
+			if rel == "servroot" {
+				hasServroot = true
+			}
 
-		hdr, err := tar.FileInfoHeader(info, linkTarget)
+			name := filepath.ToSlash(rel)
+			linkTarget := ""
+			if info.Mode()&os.ModeSymlink != 0 {
+				linkTarget, err = os.Readlink(path)
+				if err != nil {
+					return err
+				}
+			}
+
+			hdr, err := tar.FileInfoHeader(info, linkTarget)
+			if err != nil {
+				return err
+			}
+			if info.IsDir() && !strings.HasSuffix(name, "/") {
+				name += "/"
+			}
+			hdr.Name = name
+
+			if err := tw.WriteHeader(hdr); err != nil {
+				return err
+			}
+			if !info.Mode().IsRegular() {
+				return nil
+			}
+
+			file, err := os.Open(path)
+			if err != nil {
+				return err
+			}
+
+			_, copyErr := io.Copy(tw, file)
+			closeErr := file.Close()
+			if copyErr != nil {
+				return copyErr
+			}
+			return closeErr
+		})
 		if err != nil {
-			return err
-		}
-		if info.IsDir() && !strings.HasSuffix(name, "/") {
-			name += "/"
-		}
-		hdr.Name = name
-
-		if err := tw.WriteHeader(hdr); err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			return nil
+			closeWithError(err)
+			return
 		}
 
-		file, err := os.Open(path)
-		if err != nil {
-			return err
+		if !hasServroot {
+			if err := tw.WriteHeader(&tar.Header{
+				Name:     "servroot/",
+				Typeflag: tar.TypeDir,
+				Mode:     0755,
+			}); err != nil {
+				closeWithError(err)
+				return
+			}
 		}
-		defer file.Close()
+		if err := tw.Close(); err != nil {
+			_ = pw.CloseWithError(err)
+			return
+		}
+		_ = pw.Close()
+	}()
 
-		if _, err := io.Copy(tw, file); err != nil {
-			return err
-		}
-		return nil
-	})
-	if err != nil {
-		tw.Close()
-		return nil, err
-	}
-	if !hasServroot {
-		if err := tw.WriteHeader(&tar.Header{
-			Name:     "servroot/",
-			Typeflag: tar.TypeDir,
-			Mode:     0755,
-		}); err != nil {
-			tw.Close()
-			return nil, err
-		}
-	}
-	if err := tw.Close(); err != nil {
-		return nil, err
-	}
-
-	return io.NopCloser(bytes.NewReader(buf.Bytes())), nil
+	return pr, nil
 }

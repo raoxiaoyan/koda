@@ -29,6 +29,9 @@ func TestTarDirectoryIncludesServrootMountpoint(t *testing.T) {
 		t.Fatalf("tarDirectory: %v", err)
 	}
 	defer archive.Close()
+	if _, ok := archive.(*io.PipeReader); !ok {
+		t.Fatalf("tarDirectory should stream via *io.PipeReader, got %T", archive)
+	}
 
 	entries := map[string]byte{}
 	tr := tar.NewReader(archive)
@@ -54,6 +57,16 @@ func TestTarDirectoryIncludesServrootMountpoint(t *testing.T) {
 	}
 	if _, exists := entries["servroot"]; exists {
 		t.Fatalf("expected servroot directory entry to keep trailing slash, got entries %#v", entries)
+	}
+}
+
+func TestTarDirectoryMissingRootFailsSynchronously(t *testing.T) {
+	archive, err := tarDirectory(filepath.Join(t.TempDir(), "missing"))
+	if err == nil {
+		if archive != nil {
+			archive.Close()
+		}
+		t.Fatal("expected missing root error, got nil")
 	}
 }
 
