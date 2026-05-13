@@ -209,6 +209,73 @@ func TestDefaultCacheRootRespectsEnv(t *testing.T) {
 	}
 }
 
+func TestDefaultCacheRootNormalizesRelativeXDGCacheHome(t *testing.T) {
+	t.Setenv("KODA_CACHE_DIR", "")
+	t.Setenv("LOCALAPPDATA", "")
+
+	cwd := t.TempDir()
+	prevWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	if err := os.Chdir(cwd); err != nil {
+		t.Fatalf("Chdir(%q): %v", cwd, err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(prevWD); err != nil {
+			t.Fatalf("restoring working directory: %v", err)
+		}
+	})
+
+	t.Setenv("XDG_CACHE_HOME", filepath.Join("relative", "cache"))
+
+	root, err := DefaultCacheRoot()
+	if err != nil {
+		t.Fatalf("DefaultCacheRoot: %v", err)
+	}
+
+	wantBase, err := filepath.Abs(filepath.Join("relative", "cache"))
+	if err != nil {
+		t.Fatalf("Abs: %v", err)
+	}
+	want := filepath.Join(wantBase, "koda", "assets")
+	if root != want {
+		t.Errorf("root = %q, want %q", root, want)
+	}
+}
+
+func TestAbsPathFromEnvNormalizesRelativePath(t *testing.T) {
+	cwd := t.TempDir()
+	prevWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	if err := os.Chdir(cwd); err != nil {
+		t.Fatalf("Chdir(%q): %v", cwd, err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(prevWD); err != nil {
+			t.Fatalf("restoring working directory: %v", err)
+		}
+	})
+
+	relative := filepath.Join("relative", "cache")
+	want, err := filepath.Abs(relative)
+	if err != nil {
+		t.Fatalf("Abs: %v", err)
+	}
+
+	for _, envName := range []string{"XDG_CACHE_HOME", "LOCALAPPDATA"} {
+		got, err := absPathFromEnv(envName, relative)
+		if err != nil {
+			t.Fatalf("absPathFromEnv(%q): %v", envName, err)
+		}
+		if got != want {
+			t.Errorf("absPathFromEnv(%q) = %q, want %q", envName, got, want)
+		}
+	}
+}
+
 func TestDescriptorString(t *testing.T) {
 	d := Descriptor{Source: SourcePongo, KongVersion: "3.9.0", Ref: "master"}
 	if got := d.String(); got != "pongo@3.9.0#master" {
