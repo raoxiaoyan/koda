@@ -1,6 +1,9 @@
 package runtime
 
 import (
+	"crypto/md5"
+	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -8,8 +11,19 @@ import (
 )
 
 func TestNewNamespaceEmbedsBuildSpecEditionAndHash(t *testing.T) {
-	ns := NewNamespace("/tmp/plugin", "oss", "3.9.0")
-	want := "koda-" + buildinfo.BuildSpec + "-b1e11c1f-ce-3.9.0"
+	projectPath := "/tmp/plugin"
+	ns := NewNamespace(projectPath, "oss", "3.9.0")
+	absPath, err := filepath.Abs(projectPath)
+	if err != nil {
+		t.Fatalf("filepath.Abs(%q): %v", projectPath, err)
+	}
+	hash := fmt.Sprintf("%x", md5.Sum([]byte(absPath)))[:8]
+	want := fmt.Sprintf("koda-%s-%s-%s-%s",
+		buildinfo.BuildSpec,
+		hash,
+		buildinfo.EditionTag("oss"),
+		sanitizeNamespaceSegment("3.9.0"),
+	)
 	if ns.Base != want {
 		t.Errorf("namespace base = %q, want %q", ns.Base, want)
 	}
