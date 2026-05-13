@@ -72,21 +72,29 @@ func (c *Cache) Root() string {
 // DefaultCacheRoot resolves the platform-appropriate cache directory.
 func DefaultCacheRoot() (string, error) {
 	if explicit := strings.TrimSpace(os.Getenv("KODA_CACHE_DIR")); explicit != "" {
-		abs, err := filepath.Abs(explicit)
+		abs, err := absPathFromEnv("KODA_CACHE_DIR", explicit)
 		if err != nil {
-			return "", fmt.Errorf("resolving KODA_CACHE_DIR=%q: %w", explicit, err)
+			return "", err
 		}
 		return filepath.Join(abs, "assets"), nil
 	}
 
 	if goruntime.GOOS == "windows" {
-		if base := os.Getenv("LOCALAPPDATA"); base != "" {
-			return filepath.Join(base, "koda", "assets"), nil
+		if base := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); base != "" {
+			abs, err := absPathFromEnv("LOCALAPPDATA", base)
+			if err != nil {
+				return "", err
+			}
+			return filepath.Join(abs, "koda", "assets"), nil
 		}
 	}
 
 	if xdg := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); xdg != "" {
-		return filepath.Join(xdg, "koda", "assets"), nil
+		abs, err := absPathFromEnv("XDG_CACHE_HOME", xdg)
+		if err != nil {
+			return "", err
+		}
+		return filepath.Join(abs, "koda", "assets"), nil
 	}
 
 	home, err := os.UserHomeDir()
@@ -94,6 +102,14 @@ func DefaultCacheRoot() (string, error) {
 		return "", fmt.Errorf("resolving user home dir: %w", err)
 	}
 	return filepath.Join(home, ".cache", "koda", "assets"), nil
+}
+
+func absPathFromEnv(name, value string) (string, error) {
+	abs, err := filepath.Abs(value)
+	if err != nil {
+		return "", fmt.Errorf("resolving %s=%q: %w", name, value, err)
+	}
+	return abs, nil
 }
 
 // EntryDir returns the directory where an entry for the given descriptor lives.
