@@ -295,6 +295,13 @@ func (e *Environment) ensureAssets(ctx context.Context) error {
 	return nil
 }
 
+// PrepareAssets validates and materializes the configured spec assets into the
+// host cache. Commands that do not otherwise start the runtime can call this to
+// fail early on invalid asset sources or refs.
+func (e *Environment) PrepareAssets(ctx context.Context) error {
+	return e.ensureAssets(ctx)
+}
+
 // EnsureTestImage builds the koda test image when it is not already cached
 // locally. It is a side-effect-free check + build (no postgres, no
 // migrations) used by `koda run` to auto-recover when the user runs tests

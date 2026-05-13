@@ -15,3 +15,6 @@ coverage.txt
 .idea/
 .vscode/
 .DS_Store
+
+# koda vendor directory (busted + test deps)
+.koda/vendor/

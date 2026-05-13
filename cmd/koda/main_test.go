@@ -1,10 +1,25 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/kong/koda/internal/config"
 )
+
+type stubBuildAssetsValidator struct {
+	called bool
+	err    error
+}
+
+func (s *stubBuildAssetsValidator) PrepareAssets(_ context.Context) error {
+	s.called = true
+	return s.err
+}
 
 func TestInferEditionFromVersionSpec(t *testing.T) {
 	tests := []struct {
@@ -87,6 +102,75 @@ func TestResolveAssetsFlagInputsEmptyShortcut(t *testing.T) {
 func TestResolveAssetsFlagInputsRejectsUnknownSource(t *testing.T) {
 	if _, _, err := resolveAssetsFlagInputs("dir"); err == nil {
 		t.Error("expected unknown source 'dir' to be rejected")
+	}
+}
+
+func TestValidateAssetsForBuildCallsPrepareAssets(t *testing.T) {
+	stub := &stubBuildAssetsValidator{}
+	if err := validateAssetsForBuild(context.Background(), stub); err != nil {
+		t.Fatalf("validateAssetsForBuild: %v", err)
+	}
+	if !stub.called {
+		t.Fatal("expected PrepareAssets to be called")
+	}
+}
+
+func TestValidateAssetsForBuildWrapsError(t *testing.T) {
+	stub := &stubBuildAssetsValidator{err: errors.New("download kong-pongo 3.9.1.x: status 404 Not Found")}
+	err := validateAssetsForBuild(context.Background(), stub)
+	if err == nil {
+		t.Fatal("expected validateAssetsForBuild to fail")
+	}
+	if !strings.Contains(err.Error(), "validating test assets") {
+		t.Fatalf("expected wrapped error, got %v", err)
+	}
+}
+
+func TestValidateGatewayLicenseContentAcceptsLicenseObject(t *testing.T) {
+	err := validateGatewayLicenseContent(`{"license":{"payload":"test"}}`)
+	if err != nil {
+		t.Fatalf("validateGatewayLicenseContent: %v", err)
+	}
+}
+
+func TestValidateGatewayLicenseContentRejectsInvalidJSON(t *testing.T) {
+	err := validateGatewayLicenseContent(`{"license":`)
+	if err == nil {
+		t.Fatal("expected invalid JSON to fail")
+	}
+}
+
+func TestValidateGatewayLicenseContentRejectsMissingLicenseField(t *testing.T) {
+	err := validateGatewayLicenseContent(`{"payload":"test"}`)
+	if err == nil {
+		t.Fatal("expected missing license field to fail")
+	}
+}
+
+func TestInspectGatewayLicenseUsesLicensePath(t *testing.T) {
+	licensePath := filepath.Join(t.TempDir(), "license.json")
+	if err := os.WriteFile(licensePath, []byte(`{"license":{"payload":"test"}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	status, err := inspectGatewayLicense(&config.ProjectConfig{Gateway: config.GatewayConfig{LicensePath: licensePath}})
+	if err != nil {
+		t.Fatalf("inspectGatewayLicense: %v", err)
+	}
+	if !strings.Contains(status.Source, "gateway.license_path") {
+		t.Fatalf("expected license_path source, got %q", status.Source)
+	}
+}
+
+func TestInspectGatewayLicenseRejectsInvalidLicensePathContent(t *testing.T) {
+	licensePath := filepath.Join(t.TempDir(), "license.json")
+	if err := os.WriteFile(licensePath, []byte(`not-json`), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := inspectGatewayLicense(&config.ProjectConfig{Gateway: config.GatewayConfig{LicensePath: licensePath}})
+	if err == nil {
+		t.Fatal("expected invalid license_path content to fail")
 	}
 }
 

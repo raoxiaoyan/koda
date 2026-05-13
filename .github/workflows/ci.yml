@@ -57,6 +57,13 @@ jobs:
           test -f "$tmpdir/koda.yaml"
           test -d "$tmpdir/spec"
 
+      - name: Cache list is empty before any cache-using command
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./bin/koda cache list | tee /tmp/cache-list-pre.txt
+          grep -q '(empty)' /tmp/cache-list-pre.txt
+
       - name: Smoke doctor
         run: ./bin/koda doctor -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0
 
@@ -66,13 +73,6 @@ jobs:
           path="$(./bin/koda cache path)"
           test -n "$path"
           echo "Cache root: $path"
-
-      - name: Cache list is empty before any run
-        shell: bash
-        run: |
-          set -euo pipefail
-          ./bin/koda cache list | tee /tmp/cache-list-pre.txt
-          grep -q '(empty)' /tmp/cache-list-pre.txt
 
       - name: Smoke build
         run: ./bin/koda build -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0
