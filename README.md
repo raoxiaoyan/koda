@@ -163,8 +163,8 @@ Environment actions:
 
 | Command | Description |
 |------|------|
-| `koda doctor` | Check Docker, config loading, and version resolution |
-| `koda build [--force|-f] [--dockerfile PATH] [--no-cache]` | Build or rebuild the test image |
+| `koda doctor` | Check Docker, config loading, version resolution, license configuration, and spec assets |
+| `koda build [--force|-f] [--dockerfile PATH] [--no-cache]` | Build or rebuild the test image; warn if configured spec assets are invalid |
 | `koda up` | Start the environment |
 | `koda down` | Stop and remove containers, network, and runtime volume |
 
@@ -445,7 +445,7 @@ For enterprise plugin work, one of these license flows is usually enough:
 - set `gateway.license_data` in `koda.yaml`
 - export `KONG_LICENSE_DATA` before invoking `koda`
 
-Koda mirrors `KONG_LICENSE_DATA` into `KONG_TEST_LICENSE_DATA` automatically, so the same license value works for both Gateway startup and Kong's test helpers.
+Koda mirrors `KONG_LICENSE_DATA` into `KONG_TEST_LICENSE_DATA` automatically, so the same license value works for both Gateway startup and Kong's test helpers. `koda doctor` validates the resolved license source too, including `gateway.license_path` file contents when that path is configured.
 
 With `KODA_PROJECT` set, the common `kong-ee` workflows look like this.
 

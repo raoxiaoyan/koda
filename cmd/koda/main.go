@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/signal"
@@ -93,6 +94,25 @@ func resolveAssetsFlagInputs(shortcut string) (string, string, error) {
 		return "", "", err
 	}
 	return source, ref, nil
+}
+
+type buildAssetsValidator interface {
+	PrepareAssets(ctx context.Context) error
+}
+
+func validateAssetsForBuild(ctx context.Context, env buildAssetsValidator) error {
+	log.Step("Validating configured test assets")
+	if err := env.PrepareAssets(ctx); err != nil {
+		return fmt.Errorf("validating test assets: %w", err)
+	}
+	return nil
+}
+
+func warnInvalidAssetsForBuild(ctx context.Context, env buildAssetsValidator) {
+	if err := validateAssetsForBuild(ctx, env); err != nil {
+		log.Warnf("Configured test assets are not ready: %v", err)
+		log.Warnf("koda build will continue, but koda up / koda run may fail until assets are fixed")
+	}
 }
 
 // ── Shared setup ────────────────────────────────────────────────────────────
@@ -372,6 +392,62 @@ func resolveGatewayLicense(cfg *config.ProjectConfig) string {
 		return ""
 	}
 	return strings.TrimSpace(string(data))
+}
+
+type gatewayLicenseStatus struct {
+	Source string
+	Bytes  int
+}
+
+func inspectGatewayLicense(cfg *config.ProjectConfig) (gatewayLicenseStatus, error) {
+	if license := strings.TrimSpace(os.Getenv("KONG_LICENSE_DATA")); license != "" {
+		if err := validateGatewayLicenseContent(license); err != nil {
+			return gatewayLicenseStatus{Source: "env KONG_LICENSE_DATA", Bytes: len(license)}, fmt.Errorf("env KONG_LICENSE_DATA: %w", err)
+		}
+		return gatewayLicenseStatus{Source: "env KONG_LICENSE_DATA", Bytes: len(license)}, nil
+	}
+
+	if license := strings.TrimSpace(cfg.Gateway.LicenseData); license != "" {
+		if err := validateGatewayLicenseContent(license); err != nil {
+			return gatewayLicenseStatus{Source: "koda.yaml gateway.license_data", Bytes: len(license)}, fmt.Errorf("koda.yaml gateway.license_data: %w", err)
+		}
+		return gatewayLicenseStatus{Source: "koda.yaml gateway.license_data", Bytes: len(license)}, nil
+	}
+
+	if path := strings.TrimSpace(cfg.Gateway.LicensePath); path != "" {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return gatewayLicenseStatus{Source: "koda.yaml gateway.license_path"}, fmt.Errorf("reading gateway.license_path %q: %w", path, err)
+		}
+		license := strings.TrimSpace(string(data))
+		if err := validateGatewayLicenseContent(license); err != nil {
+			return gatewayLicenseStatus{Source: fmt.Sprintf("koda.yaml gateway.license_path (%s)", path), Bytes: len(license)}, fmt.Errorf("gateway.license_path %q: %w", path, err)
+		}
+		return gatewayLicenseStatus{Source: fmt.Sprintf("koda.yaml gateway.license_path (%s)", path), Bytes: len(license)}, nil
+	}
+
+	return gatewayLicenseStatus{}, nil
+}
+
+func validateGatewayLicenseContent(license string) error {
+	trimmed := strings.TrimSpace(license)
+	if trimmed == "" {
+		return fmt.Errorf("empty license data")
+	}
+
+	var decoded any
+	if err := json.Unmarshal([]byte(trimmed), &decoded); err != nil {
+		return fmt.Errorf("invalid JSON: %w", err)
+	}
+
+	root, ok := decoded.(map[string]any)
+	if !ok {
+		return fmt.Errorf("license data must be a JSON object")
+	}
+	if _, ok := root["license"]; !ok {
+		return fmt.Errorf("missing top-level \"license\" field")
+	}
+	return nil
 }
 
 func (e *env) makeNS(kv *versions.KongVersion) runtime.Namespace {
@@ -787,6 +863,9 @@ func newDoctorCmd() *cobra.Command {
 
 			allOK := true
 			e, setupErr := setup()
+			var resolvedKV *versions.KongVersion
+			var licenseStatus gatewayLicenseStatus
+			var licenseErr error
 
 			// 1. Docker
 			if setupErr == nil {
@@ -823,10 +902,17 @@ func newDoctorCmd() *cobra.Command {
 			}
 
 			// 4. Kong license
-			if license := os.Getenv("KONG_LICENSE_DATA"); license != "" {
-				log.Success("KONG_LICENSE_DATA present", "bytes", len(license))
-			} else {
-				log.Warn("KONG_LICENSE_DATA not set (OSS mode only)")
+			if setupErr == nil {
+				licenseStatus, licenseErr = inspectGatewayLicense(e.cfg)
+				switch {
+				case licenseErr != nil:
+					log.Error("Gateway license invalid", "err", licenseErr)
+					allOK = false
+				case licenseStatus.Source != "":
+					log.Success("Gateway license resolved", "source", licenseStatus.Source, "bytes", licenseStatus.Bytes)
+				default:
+					log.Warn("Gateway license not configured (OSS mode only)")
+				}
 			}
 
 			// 5. Config file
@@ -840,26 +926,54 @@ func newDoctorCmd() *cobra.Command {
 				log.Info("Active config", "version", e.cfg.Gateway.Version, "edition", e.cfg.Gateway.Edition, "image", e.cfg.Gateway.Image)
 			}
 
-			// 6. EE checks
+			// 6. Assets
+			if setupErr == nil {
+				resolved, resolvedErr := e.resolveVersion()
+				resolvedKV = resolved
+				if resolvedErr != nil {
+					log.Error("Could not resolve Kong version", "err", resolvedErr)
+					allOK = false
+				} else {
+					runtimeEnv, envErr := e.makeEnv(resolvedKV)
+					if envErr != nil {
+						log.Error("Could not prepare runtime environment", "err", envErr)
+						allOK = false
+					} else if err := validateAssetsForBuild(context.Background(), runtimeEnv); err != nil {
+						log.Error("Configured test assets invalid", "err", err)
+						allOK = false
+					} else {
+						log.Success("Configured test assets validated")
+					}
+				}
+			}
+
+			// 7. EE checks
 			if setupErr == nil && e.cfg.Gateway.Edition == "enterprise" {
-				kv, err := e.resolveVersion()
-				if err == nil {
+				var resolvedErr error
+				if resolvedKV == nil {
+					resolvedKV, resolvedErr = e.resolveVersion()
+				}
+				if resolvedErr == nil && resolvedKV != nil {
 					eeImg := e.cfg.Gateway.Image
 					if eeImg == "" {
-						eeImg = kv.ImageRef("enterprise")
+						eeImg = resolvedKV.ImageRef("enterprise")
 					}
 					if eeImg != ":" {
 						log.Success("EE image configured", "image", eeImg)
 					} else {
-						log.Error("EE image not configured", "version", kv.Version)
+						log.Error("EE image not configured", "version", resolvedKV.Version)
 						allOK = false
 					}
 				} else {
-					log.Error("Could not resolve Kong version from configured image", "err", err)
+					log.Error("Could not resolve Kong version from configured image", "err", resolvedErr)
 					allOK = false
 				}
-				if os.Getenv("KONG_LICENSE_DATA") == "" {
-					log.Error("Enterprise edition selected but KONG_LICENSE_DATA is not set")
+				if licenseStatus.Source == "" {
+					log.Error("Enterprise edition selected but no gateway license is configured")
+					allOK = false
+				}
+				if licenseErr != nil {
+					log.Error("Enterprise edition selected but the configured gateway license is invalid")
 					allOK = false
 				}
 			}
@@ -891,7 +1005,9 @@ func newBuildCmd() *cobra.Command {
 The test image contains Kong + busted + a Lua/Rust build toolchain. It does
 NOT contain the spec tree (helpers/fixtures/bin/busted) — those are
 materialized into a host cache by koda and bind-mounted into the container at
-runtime (see koda.yaml assets section and 'koda cache' subcommands).
+runtime (see koda.yaml assets section and 'koda cache' subcommands). The build
+warns when the configured asset source cannot be prepared yet, but still
+continues so you can rebuild the image independently of asset issues.
 
 Image naming:
   koda-<buildSpec>-<edition>:<kongVersion>
@@ -940,6 +1056,8 @@ Examples:
 			if err := pullImageForBuild(ctx, e.cli, baseImg); err != nil {
 				return fmt.Errorf("pulling base image: %w", err)
 			}
+
+			warnInvalidAssetsForBuild(ctx, runtimeEnv)
 
 			testImg := runtimeEnv.ResolveTestImage()
 
