@@ -118,10 +118,9 @@ func (p *LocalProvider) cacheRef() string {
 	switch p.mode {
 	case ModeLive:
 		// Live mode's content hash is computed lazily during Materialize. The
-		// Describe()-time fallback uses an absolute-path fingerprint so cache
-		// inspection ("koda cache list") still groups entries by source dir.
-		sum := sha256.Sum256([]byte("live:" + p.path))
-		return "live-" + hex.EncodeToString(sum[:6])
+		// Describe()-time fallback uses only the source-path fingerprint so
+		// cache inspection still groups entries by checkout.
+		return liveRefPrefix(p.path)
 	default:
 		return p.mode.String() + "-" + p.ref
 	}
@@ -244,7 +243,7 @@ func (p *LocalProvider) materializeLive() (string, error) {
 		return "", fmt.Errorf("hashing %s: %w", p.path, err)
 	}
 
-	d := Descriptor{Source: SourceLocal, KongVersion: p.kongVersion, Ref: "live-" + hash}
+	d := Descriptor{Source: SourceLocal, KongVersion: p.kongVersion, Ref: liveRef(p.path, hash)}
 	if p.cache.Has(d) {
 		// Already materialised at this content hash; bind that slot. The
 		// volume sync is also a no-op because its descriptor key matches.
@@ -286,7 +285,7 @@ func (p *LocalProvider) pruneStaleLiveEntries(keep Descriptor) error {
 		if e.Descriptor.KongVersion != p.kongVersion {
 			continue
 		}
-		if !strings.HasPrefix(e.Descriptor.Ref, "live-") {
+		if !strings.HasPrefix(e.Descriptor.Ref, liveRefPrefix(p.path)+"-") {
 			continue
 		}
 		if e.Descriptor.Ref == keep.Ref {
@@ -297,6 +296,23 @@ func (p *LocalProvider) pruneStaleLiveEntries(keep Descriptor) error {
 		}
 	}
 	return nil
+}
+
+func liveRef(path, contentHash string) string {
+	return liveRefPrefix(path) + "-" + contentHash
+}
+
+func liveRefPrefix(path string) string {
+	return "live-" + pathFingerprint(path)
+}
+
+func pathFingerprint(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = filepath.Clean(path)
+	}
+	sum := sha256.Sum256([]byte(filepath.Clean(abs)))
+	return hex.EncodeToString(sum[:6])
 }
 
 // hashTreeWithSelector walks root and digests (rel_path, size, mtime_ns) for

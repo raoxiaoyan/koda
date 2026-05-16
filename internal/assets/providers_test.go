@@ -70,11 +70,11 @@ func TestPongoProviderMaterialize(t *testing.T) {
 			t.Errorf("fetcher called with ref=%q", ref)
 		}
 		return gzipTar(t, map[string]string{
-			"kong-pongo-master/kong-versions/3.9.0/kong/Makefile":              "main",
-			"kong-pongo-master/kong-versions/3.9.0/kong/spec/helpers.lua":      "spec",
-			"kong-pongo-master/kong-versions/3.9.0/kong/spec/01-unit/foo.lua":  "skip",
-			"kong-pongo-master/kong-versions/3.10.0/kong/Makefile":             "wrong",
-			"kong-pongo-master/README.md":                                      "ignore",
+			"kong-pongo-master/kong-versions/3.9.0/kong/Makefile":             "main",
+			"kong-pongo-master/kong-versions/3.9.0/kong/spec/helpers.lua":     "spec",
+			"kong-pongo-master/kong-versions/3.9.0/kong/spec/01-unit/foo.lua": "skip",
+			"kong-pongo-master/kong-versions/3.10.0/kong/Makefile":            "wrong",
+			"kong-pongo-master/README.md":                                     "ignore",
 		}), nil
 	}
 
@@ -255,12 +255,12 @@ func seedWorktree(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
 	files := map[string]string{
-		"Makefile":            "all:\n",
-		"bin/busted":          "#!/bin/sh\nexit 0\n",
-		"spec/helpers.lua":    "return {}\n",
-		"spec/01-unit/x.lua":  "should be filtered\n",
-		"docs/index.md":       "should be filtered\n",
-		".git/HEAD":           "ref: refs/heads/main\n",
+		"Makefile":           "all:\n",
+		"bin/busted":         "#!/bin/sh\nexit 0\n",
+		"spec/helpers.lua":   "return {}\n",
+		"spec/01-unit/x.lua": "should be filtered\n",
+		"docs/index.md":      "should be filtered\n",
+		".git/HEAD":          "ref: refs/heads/main\n",
 	}
 	for rel, contents := range files {
 		full := filepath.Join(root, rel)
@@ -313,6 +313,34 @@ func TestLocalProviderLiveCacheHitOnUnchangedWorktree(t *testing.T) {
 	}
 }
 
+func TestLocalProviderLiveDifferentWorktreesUseDifferentSlots(t *testing.T) {
+	cache := NewCacheAt(t.TempDir())
+	worktreeA := seedWorktree(t)
+	worktreeB := seedWorktree(t)
+
+	pA := NewLocalProvider(cache, "3.9.1.0", EditionEnterprise, ModeLive, "", worktreeA)
+	first, err := pA.Materialize(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pB := NewLocalProvider(cache, "3.9.1.0", EditionEnterprise, ModeLive, "", worktreeB)
+	second, err := pB.Materialize(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if first == second {
+		t.Fatalf("different worktrees should not share the same live cache slot: %q", first)
+	}
+	if _, err := os.Stat(first); err != nil {
+		t.Fatalf("first live slot should remain after materializing second worktree: %v", err)
+	}
+	if _, err := os.Stat(second); err != nil {
+		t.Fatalf("second live slot missing: %v", err)
+	}
+}
+
 func TestLocalProviderLiveContentEditAllocatesNewSlot(t *testing.T) {
 	cache := NewCacheAt(t.TempDir())
 	worktree := seedWorktree(t)
@@ -345,6 +373,47 @@ func TestLocalProviderLiveContentEditAllocatesNewSlot(t *testing.T) {
 	// Prior slot should be pruned by the new Materialize call (live cache cleans up after itself).
 	if _, err := os.Stat(first); !os.IsNotExist(err) {
 		t.Errorf("expected prior live slot %q to be removed, got err=%v", first, err)
+	}
+}
+
+func TestLocalProviderLiveEditPrunesOnlySameWorktree(t *testing.T) {
+	cache := NewCacheAt(t.TempDir())
+	worktreeA := seedWorktree(t)
+	worktreeB := seedWorktree(t)
+
+	pA := NewLocalProvider(cache, "3.9.1.0", EditionEnterprise, ModeLive, "", worktreeA)
+	firstA, err := pA.Materialize(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pB := NewLocalProvider(cache, "3.9.1.0", EditionEnterprise, ModeLive, "", worktreeB)
+	firstB, err := pB.Materialize(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	time.Sleep(20 * time.Millisecond)
+	if err := os.WriteFile(filepath.Join(worktreeA, "spec/helpers.lua"), []byte("return {updated=true}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(time.Second)
+	if err := os.Chtimes(filepath.Join(worktreeA, "spec/helpers.lua"), future, future); err != nil {
+		t.Fatal(err)
+	}
+
+	secondA, err := pA.Materialize(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secondA == firstA {
+		t.Fatalf("expected edited worktree to get a new live slot, got %q", secondA)
+	}
+	if _, err := os.Stat(firstA); !os.IsNotExist(err) {
+		t.Fatalf("old slot for edited worktree should be pruned, got err=%v", err)
+	}
+	if _, err := os.Stat(firstB); err != nil {
+		t.Fatalf("other worktree's live slot should remain, got err=%v", err)
 	}
 }
 
