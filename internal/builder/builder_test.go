@@ -157,13 +157,43 @@ func TestBuildContextIncludesEmptyCustomCACertPlaceholder(t *testing.T) {
 
 func TestEnsureCustomCACertDockerfileInjectsBeforeNetworkSteps(t *testing.T) {
 	input := []byte("FROM kong\nUSER root\nRUN apk add curl\nUSER kong\n")
-	output := string(ensureCustomCACertDockerfile(input))
+	output := string(ensureCustomCACertDockerfile(input, "kong"))
 
 	if !strings.Contains(output, cacert.BuildArgEnabled) {
 		t.Fatalf("expected injected Dockerfile to contain %s", cacert.BuildArgEnabled)
 	}
 	if strings.Index(output, cacert.BuildArgEnabled) > strings.Index(output, "RUN apk add curl") {
 		t.Fatalf("expected custom CA install snippet before networked RUN step\n%s", output)
+	}
+	if strings.Contains(output, "\n+") {
+		t.Fatalf("expected injected Dockerfile snippet to omit patch markers\n%s", output)
+	}
+}
+
+func TestEnsureCustomCACertDockerfilePreservesExplicitUserDirective(t *testing.T) {
+	input := []byte("FROM kong\nARG FOO=bar\nUSER kong\nRUN whoami\n")
+	output := string(ensureCustomCACertDockerfile(input, "kong"))
+
+	if !strings.Contains(output, "USER root\nARG "+cacert.BuildArgEnabled) {
+		t.Fatalf("expected injected snippet to switch to root before the explicit user\n%s", output)
+	}
+	if !strings.Contains(output, "USER kong\nRUN whoami") {
+		t.Fatalf("expected existing user directive to remain in place\n%s", output)
+	}
+	if strings.Count(output, "USER kong\n") != 1 {
+		t.Fatalf("expected to preserve exactly one explicit user restore\n%s", output)
+	}
+}
+
+func TestEnsureCustomCACertDockerfileRestoresBaseImageUserWhenUnset(t *testing.T) {
+	input := []byte("FROM kong\nRUN whoami\n")
+	output := string(ensureCustomCACertDockerfile(input, "kong"))
+
+	if !strings.Contains(output, "USER root\nARG "+cacert.BuildArgEnabled) {
+		t.Fatalf("expected injected snippet to switch to root\n%s", output)
+	}
+	if !strings.Contains(output, "USER kong\nRUN whoami") {
+		t.Fatalf("expected injected snippet to restore the base image user before the original RUN\n%s", output)
 	}
 }
 
