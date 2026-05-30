@@ -15,6 +15,24 @@ FROM ${KONG_BASE_IMAGE}
 
 USER root
 
+ARG KODA_CUSTOM_CA_CERT_ENABLED=0
+COPY koda-custom-ca.crt /tmp/koda-custom-ca.crt
+RUN set -eux \
+    && if [ "${KODA_CUSTOM_CA_CERT_ENABLED}" = "1" ]; then \
+           install_dir=/usr/local/share/ca-certificates; \
+           if grep -q -i -E 'rhel|centos|almalinux|rocky' /etc/os-release 2>/dev/null; then \
+               install_dir=/etc/pki/ca-trust/source/anchors; \
+           fi; \
+           install -D -m 0644 /tmp/koda-custom-ca.crt "${install_dir}/koda-custom-ca.crt"; \
+           if command -v update-ca-certificates >/dev/null 2>&1; then \
+               update-ca-certificates; \
+           elif command -v update-ca-trust >/dev/null 2>&1; then \
+               update-ca-trust extract; \
+           else \
+               echo "warning: no CA update command found" >&2; \
+           fi; \
+       fi
+
 ARG KONG_LIBRARY_PREFIX=/usr/local/kong
 ENV KONG_LIBRARY_PREFIX=${KONG_LIBRARY_PREFIX}
 ENV LUAROCKS_CRYPTO_DIR=${KONG_LIBRARY_PREFIX}

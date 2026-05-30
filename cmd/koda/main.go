@@ -18,6 +18,7 @@ import (
 
 	"github.com/kong/koda/internal/builder"
 	"github.com/kong/koda/internal/buildinfo"
+	"github.com/kong/koda/internal/cacert"
 	"github.com/kong/koda/internal/config"
 	"github.com/kong/koda/internal/log"
 	"github.com/kong/koda/internal/runtime"
@@ -27,14 +28,15 @@ import (
 // ── Global flags ────────────────────────────────────────────────────────────
 
 var (
-	flagKongVersion string
-	flagKongImage   string
-	flagEdition     string
-	flagProject     string
-	flagVerbose     bool
-	flagNoColor     bool
-	flagAssets      string // shortcut: <source>[@<ref>]
-	flagAssetsPath  string
+	flagKongVersion  string
+	flagKongImage    string
+	flagEdition      string
+	flagProject      string
+	flagVerbose      bool
+	flagNoColor      bool
+	flagAssets       string // shortcut: <source>[@<ref>]
+	flagAssetsPath   string
+	flagCustomCACert string
 )
 
 func main() {
@@ -60,6 +62,7 @@ concurrent matrix testing, and a first-class developer experience.`,
 	root.PersistentFlags().BoolVar(&flagNoColor, "no-color", false, "Disable ANSI colour output")
 	root.PersistentFlags().StringVar(&flagAssets, "assets", "", "Where to materialize /kong spec assets, in shortcut form: <source>[@<ref>] (e.g. pongo, pongo@master, local@release/3.9.1.x).")
 	root.PersistentFlags().StringVar(&flagAssetsPath, "assets-path", "", "Local Kong checkout path for the local source")
+	root.PersistentFlags().StringVar(&flagCustomCACert, "custom-ca-cert", "", fmt.Sprintf("Path to custom CA certificate in PEM format (default: $%s)", cacert.EnvVar))
 
 	root.AddCommand(
 		newUpCmd(),
@@ -173,7 +176,13 @@ func setup() (*env, error) {
 		cfg.Gateway.Image = envImage
 	}
 
-	config.ApplyFlags(cfg, flagKongVersion, flagEdition, flagKongImage, 0)
+	// Handle custom CA cert: flag > env > koda.yaml
+	customCACert := flagCustomCACert
+	if customCACert == "" {
+		customCACert = os.Getenv(cacert.EnvVar)
+	}
+
+	config.ApplyFlags(cfg, flagKongVersion, flagEdition, flagKongImage, customCACert, 0)
 	if _, _, err := resolveAssetsFlagInputs(flagAssets); err != nil {
 		return nil, err
 	}
@@ -926,7 +935,23 @@ func newDoctorCmd() *cobra.Command {
 				log.Info("Active config", "version", e.cfg.Gateway.Version, "edition", e.cfg.Gateway.Edition, "image", e.cfg.Gateway.Image)
 			}
 
-			// 6. Assets
+			// 6. Custom CA certificate
+			if setupErr == nil {
+				if strings.TrimSpace(e.cfg.Runtime.CustomCACert) == "" {
+					log.Info("Custom CA certificate not configured")
+				} else if resolvedCACert, err := cacert.ResolveOptional(e.cfg.Runtime.CustomCACert); err != nil {
+					log.Error("Custom CA certificate invalid", "err", err)
+					allOK = false
+				} else {
+					fingerprint := resolvedCACert.SHA256
+					if len(fingerprint) > 12 {
+						fingerprint = fingerprint[:12]
+					}
+					log.Success("Custom CA certificate valid", "path", resolvedCACert.HostPath, "sha256", fingerprint)
+				}
+			}
+
+			// 7. Assets
 			if setupErr == nil {
 				resolved, resolvedErr := e.resolveVersion()
 				resolvedKV = resolved
@@ -947,7 +972,7 @@ func newDoctorCmd() *cobra.Command {
 				}
 			}
 
-			// 7. EE checks
+			// 8. EE checks
 			if setupErr == nil && e.cfg.Gateway.Edition == "enterprise" {
 				var resolvedErr error
 				if resolvedKV == nil {
@@ -1000,7 +1025,7 @@ func newBuildCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "build",
 		Short: "Build (or rebuild) the Kong test image (Kong + busted)",
-		Long: `Build the koda test image for the configured Kong version.
+		Long: fmt.Sprintf(`Build the koda test image for the configured Kong version.
 
 The test image contains Kong + busted + a Lua/Rust build toolchain. It does
 NOT contain the spec tree (helpers/fixtures/bin/busted) — those are
@@ -1011,7 +1036,7 @@ continues so you can rebuild the image independently of asset issues.
 
 Image naming:
   koda-<buildSpec>-<edition>:<kongVersion>
-  e.g. koda-b1-ee:3.9.1.0 (enterprise) or koda-b1-ce:3.9.0 (oss).
+	e.g. koda-%s-ee:3.9.1.0 (enterprise) or koda-%s-ce:3.9.0 (oss).
 
 Use this command to:
   - Force a rebuild after changing the Dockerfile
@@ -1025,7 +1050,7 @@ Examples:
   koda build -f                               # short form of --force
   koda build --no-cache                       # rebuild image without docker cache
   koda build --dockerfile ./my-Dockerfile     # use custom Dockerfile
-  koda build --kong-version 3.7.1             # build for a specific version`,
+	koda build --kong-version 3.7.1             # build for a specific version`, buildinfo.BuildSpec, buildinfo.BuildSpec),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			e, err := setup()
 			if err != nil {
@@ -1082,7 +1107,7 @@ Examples:
 				}
 			}
 
-			if err := builder.BuildTestImage(ctx, e.cli, baseImg, testImg, resolvedDockerfilePath, effectiveNoCache); err != nil {
+			if err := builder.BuildTestImage(ctx, e.cli, baseImg, testImg, resolvedDockerfilePath, e.cfg.Runtime.CustomCACert, effectiveNoCache); err != nil {
 				log.ClassifyError(err)
 				return err
 			}

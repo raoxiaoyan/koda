@@ -326,3 +326,47 @@ services:
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
+
+func TestLoadParsesCustomCACert(t *testing.T) {
+	projectDir := t.TempDir()
+	configPath := filepath.Join(projectDir, "koda.yaml")
+	configText := `version: "2.0"
+runtime:
+  custom_ca_cert: "/etc/ssl/certs/custom-ca.pem"
+`
+	if err := os.WriteFile(configPath, []byte(configText), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	cfg, _, err := Load(projectDir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Runtime.CustomCACert != "/etc/ssl/certs/custom-ca.pem" {
+		t.Errorf("custom_ca_cert = %q, want /etc/ssl/certs/custom-ca.pem", cfg.Runtime.CustomCACert)
+	}
+}
+
+func TestApplyFlagsOverridesCustomCACert(t *testing.T) {
+	cfg := &ProjectConfig{
+		Runtime: RuntimeConfig{CustomCACert: "/old/path/ca.pem"},
+	}
+
+	ApplyFlags(cfg, "", "", "", "/new/path/ca.pem", 0)
+
+	if cfg.Runtime.CustomCACert != "/new/path/ca.pem" {
+		t.Errorf("custom_ca_cert = %q, want /new/path/ca.pem", cfg.Runtime.CustomCACert)
+	}
+}
+
+func TestApplyFlagsPreservesCustomCACertWhenEmpty(t *testing.T) {
+	cfg := &ProjectConfig{
+		Runtime: RuntimeConfig{CustomCACert: "/existing/ca.pem"},
+	}
+
+	ApplyFlags(cfg, "", "", "", "", 0)
+
+	if cfg.Runtime.CustomCACert != "/existing/ca.pem" {
+		t.Errorf("custom_ca_cert mutated to %q", cfg.Runtime.CustomCACert)
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/docker/docker/api/types/mount"
+	"github.com/kong/koda/internal/buildinfo"
 )
 
 func TestTarDirectoryIncludesServrootMountpoint(t *testing.T) {
@@ -91,7 +92,7 @@ func TestAssetsDescriptorHashIsStableAndPathSensitive(t *testing.T) {
 
 func TestKongMountsUseAssetsVolume(t *testing.T) {
 	env := &Environment{
-		ns:        Namespace{Base: "koda-b1-6888bb17-ee-3.14.0.0"},
+		ns:        Namespace{Base: "koda-" + buildinfo.BuildSpec + "-6888bb17-ee-3.14.0.0"},
 		assetsDir: "/tmp/koda-assets",
 	}
 
