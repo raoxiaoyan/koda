@@ -1,6 +1,7 @@
 package builder
 
 import (
+	"archive/tar"
 	"bytes"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/kong/koda/internal/buildinfo"
+	"github.com/kong/koda/internal/cacert"
 )
 
 func TestTestImageTagOSS(t *testing.T) {
@@ -117,5 +119,84 @@ func TestStreamBuildOutputEmitsHeartbeatWhileSilent(t *testing.T) {
 
 	if !strings.Contains(out.String(), "still building: Step 1/1 : RUN make install") {
 		t.Fatalf("expected heartbeat in output, got %q", out.String())
+	}
+}
+
+func TestBuildContextIncludesCustomCACert(t *testing.T) {
+	resolved := &cacert.Resolved{Content: []byte("test-cert")}
+
+	ctx, err := buildContext([]byte("FROM kong\n"), resolved)
+	if err != nil {
+		t.Fatalf("buildContext: %v", err)
+	}
+
+	entries := readTarEntries(t, ctx)
+	if string(entries["Dockerfile"]) != "FROM kong\n" {
+		t.Fatalf("Dockerfile content mismatch: %q", string(entries["Dockerfile"]))
+	}
+	if string(entries[cacert.BuildContextPath]) != "test-cert" {
+		t.Fatalf("custom CA content mismatch: %q", string(entries[cacert.BuildContextPath]))
+	}
+}
+
+func TestBuildContextIncludesEmptyCustomCACertPlaceholder(t *testing.T) {
+	ctx, err := buildContext([]byte("FROM kong\n"), nil)
+	if err != nil {
+		t.Fatalf("buildContext: %v", err)
+	}
+
+	entries := readTarEntries(t, ctx)
+	content, ok := entries[cacert.BuildContextPath]
+	if !ok {
+		t.Fatalf("expected %s entry in build context", cacert.BuildContextPath)
+	}
+	if len(content) != 0 {
+		t.Fatalf("expected empty custom CA placeholder, got %q", string(content))
+	}
+}
+
+func TestEnsureCustomCACertDockerfileInjectsBeforeNetworkSteps(t *testing.T) {
+	input := []byte("FROM kong\nUSER root\nRUN apk add curl\nUSER kong\n")
+	output := string(ensureCustomCACertDockerfile(input))
+
+	if !strings.Contains(output, cacert.BuildArgEnabled) {
+		t.Fatalf("expected injected Dockerfile to contain %s", cacert.BuildArgEnabled)
+	}
+	if strings.Index(output, cacert.BuildArgEnabled) > strings.Index(output, "RUN apk add curl") {
+		t.Fatalf("expected custom CA install snippet before networked RUN step\n%s", output)
+	}
+}
+
+func TestImageMatchesCustomCACertLabel(t *testing.T) {
+	resolved := &cacert.Resolved{SHA256: "abc123"}
+	if !imageMatchesCustomCACertLabel(map[string]string{cacert.ImageLabelSHA256: "abc123"}, resolved) {
+		t.Fatal("expected matching custom CA label to be accepted")
+	}
+	if imageMatchesCustomCACertLabel(map[string]string{cacert.ImageLabelSHA256: "other"}, resolved) {
+		t.Fatal("expected mismatched custom CA label to be rejected")
+	}
+	if !imageMatchesCustomCACertLabel(nil, nil) {
+		t.Fatal("expected nil labels to match when no custom CA is configured")
+	}
+}
+
+func readTarEntries(t *testing.T, reader io.Reader) map[string][]byte {
+	t.Helper()
+
+	entries := map[string][]byte{}
+	tr := tar.NewReader(reader)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			return entries
+		}
+		if err != nil {
+			t.Fatalf("Next: %v", err)
+		}
+		content, err := io.ReadAll(tr)
+		if err != nil {
+			t.Fatalf("ReadAll(%s): %v", hdr.Name, err)
+		}
+		entries[hdr.Name] = content
 	}
 }

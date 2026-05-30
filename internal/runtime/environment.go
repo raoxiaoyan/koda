@@ -24,6 +24,7 @@ import (
 	"github.com/moby/term"
 
 	"github.com/kong/koda/internal/builder"
+	"github.com/kong/koda/internal/cacert"
 	"github.com/kong/koda/internal/config"
 	"github.com/kong/koda/internal/log"
 	"github.com/kong/koda/internal/versions"
@@ -47,6 +48,7 @@ type Environment struct {
 
 	testImageRef string
 	assetsDir    string // host directory materialized by internal/assets, mounted at /kong
+	customCACert *cacert.Resolved
 
 	// revisionLabelFn reads org.opencontainers.image.revision from an image.
 	// Defaults to imageRevisionLabel; overridable in tests to avoid Docker calls.
@@ -90,6 +92,9 @@ func (e *Environment) Up(ctx context.Context, projectPath string) error {
 	log.Info("Starting environment", "kong", e.kv.Version, "edition", e.cfg.Gateway.Edition)
 	log.Debugf("Namespace: %s", e.ns.Base)
 	log.Debugf("Host UID:GID: %s", e.uid)
+	if err := e.validateCustomCACert(); err != nil {
+		return err
+	}
 
 	// EE pre-flight
 	if e.cfg.Gateway.Edition == "enterprise" {
@@ -142,7 +147,7 @@ func (e *Environment) Up(ctx context.Context, projectPath string) error {
 	// Priority: versions/{version}/Dockerfile.test > embedded Dockerfile.test
 	dockerfilePath := e.ensureDockerfile(false)
 
-	if err := builder.EnsureTestImage(ctx, e.cli, baseImg, testImg, dockerfilePath); err != nil {
+	if err := builder.EnsureTestImage(ctx, e.cli, baseImg, testImg, dockerfilePath, e.cfg.Runtime.CustomCACert); err != nil {
 		return fmt.Errorf("building test image: %w", err)
 	}
 
@@ -234,6 +239,9 @@ func (e *Environment) ResolveDockerfile(forceExport bool) string {
 // RunTests executes busted inside the Kong test container.
 func (e *Environment) RunTests(ctx context.Context, projectPath string, bustedArgs []string) error {
 	e.checkDeprecatedEnv()
+	if err := e.validateCustomCACert(); err != nil {
+		return err
+	}
 	if err := e.ensureAssetsVolume(ctx); err != nil {
 		return err
 	}
@@ -458,6 +466,9 @@ func (e *Environment) Down(ctx context.Context) error {
 func (e *Environment) Shell(ctx context.Context, projectPath string) error {
 	log.Infof("Opening shell in Kong %s (plugin mounted at /custom-plugin)", e.kv.Version)
 	log.Infof("Type 'exit' to leave")
+	if err := e.validateCustomCACert(); err != nil {
+		return err
+	}
 	if err := e.ensureAssetsVolume(ctx); err != nil {
 		return err
 	}
@@ -1000,6 +1011,37 @@ func (e *Environment) clearRuntimeVolume(ctx context.Context) error {
 	return e.prepareRuntimeVolume(ctx)
 }
 
+func (e *Environment) validateCustomCACert() error {
+	if _, err := e.resolveCustomCACert(); err != nil {
+		return fmt.Errorf("custom CA certificate: %w", err)
+	}
+	return nil
+}
+
+func (e *Environment) resolveCustomCACert() (*cacert.Resolved, error) {
+	if e.cfg == nil {
+		e.customCACert = nil
+		return nil, nil
+	}
+	if strings.TrimSpace(e.cfg.Runtime.CustomCACert) == "" {
+		e.customCACert = nil
+		return nil, nil
+	}
+	if e.customCACert != nil && e.customCACert.HostPath == e.cfg.Runtime.CustomCACert {
+		return e.customCACert, nil
+	}
+
+	resolved, err := cacert.ResolveOptional(e.cfg.Runtime.CustomCACert)
+	if err != nil {
+		return nil, err
+	}
+	e.customCACert = resolved
+	if resolved != nil {
+		e.cfg.Runtime.CustomCACert = resolved.HostPath
+	}
+	return resolved, nil
+}
+
 func (e *Environment) runRuntimeHelper(ctx context.Context, name string, cmd []string) error {
 	containerName := e.ns.ContainerName(name)
 	e.removeContainer(ctx, containerName) //nolint:errcheck
@@ -1068,6 +1110,20 @@ func (e *Environment) kongMounts(projectPath string, pluginReadOnly bool) []moun
 		})
 	} else {
 		log.Debugf("Skipping /kong mount: assets directory not materialized yet")
+	}
+
+	// Mount custom CA certificate if provided.
+	resolvedCACert, err := e.resolveCustomCACert()
+	if err != nil {
+		log.Warnf("Skipping custom CA certificate mount: %v", err)
+	} else if resolvedCACert != nil {
+		log.Debugf("Mounting custom CA certificate %s", resolvedCACert.HostPath)
+		mounts = append(mounts, mount.Mount{
+			Type:     mount.TypeBind,
+			Source:   resolvedCACert.HostPath,
+			Target:   cacert.RuntimeMountPath,
+			ReadOnly: true,
+		})
 	}
 
 	return mounts
@@ -1152,6 +1208,12 @@ func (e *Environment) buildKongEnv(sidecarEnv map[string]string) []string {
 	} else if e.cfg.Gateway.Edition == "enterprise" {
 		log.Warnf("KONG_LICENSE_DATA is empty — EE features will not work")
 		log.Warnf("Set via: env KONG_LICENSE_DATA, koda.yaml gateway.license_data, or gateway.license_path")
+	}
+
+	// Custom CA certificate: set environment variables to point to mounted certificate
+	if e.cfg.Runtime.CustomCACert != "" {
+		cacert.ApplyRuntimeEnv(env)
+		log.Debugf("Custom CA certificate configured at %s", cacert.RuntimeMountPath)
 	}
 
 	result := make([]string, 0, len(env))

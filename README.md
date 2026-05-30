@@ -414,6 +414,53 @@ koda run --auto-up=false -- --output=gtest spec/01-smoke_spec.lua
 koda down
 ```
 
+## Custom CA certificates
+
+Koda supports custom CA certificates for use in environments with MITM (Man-in-the-Middle) proxies. This is useful when your network infrastructure requires certificate inspection.
+
+### Usage
+
+Specify a custom CA certificate via:
+
+**CLI flag:**
+```bash
+koda up --custom-ca-cert /path/to/ca-cert.pem
+koda run --custom-ca-cert /path/to/ca-cert.pem
+```
+
+**Environment variable:**
+```bash
+KODA_CUSTOM_CA_CERT=/path/to/ca-cert.pem koda up
+KODA_CUSTOM_CA_CERT=/path/to/ca-cert.pem koda run
+```
+
+**koda.yaml:**
+```yaml
+runtime:
+  custom_ca_cert: "/path/to/ca-cert.pem"
+```
+
+Priority: CLI flag > environment variable > koda.yaml
+
+### Certificate format
+
+The certificate must exist on disk and be a valid PEM certificate bundle. If you need to bundle multiple certificates, concatenate them in a single PEM file:
+
+```bash
+cat ca1.pem ca2.pem > combined-ca.pem
+koda up --custom-ca-cert combined-ca.pem
+```
+
+### How it works
+
+When configured, Koda will:
+1. Validate the configured certificate path and PEM contents before build or runtime startup
+2. Add the certificate to the test-image build context and install it into the container trust store during `koda build`
+3. Mount the certificate file into the test container at `/etc/ssl/certs/koda-custom-ca.crt`
+4. Set environment variables (`SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`) so tools can find the mounted certificate
+
+This allows image builds, Kong, and test plugins to make HTTPS requests through MITM proxies without certificate verification errors.
+
 ## Using Koda in kong-ee
 
 Typical layout:
@@ -581,6 +628,9 @@ kong_config:
     KONG_LOG_LEVEL: "debug"
     KONG_PLUGINS: "bundled,my-plugin"
 
+runtime:
+  custom_ca_cert: "/path/to/ca-cert.pem"  # optional: custom CA certificate for MITM proxies
+
 output:
   junit_path: "test-results/junit.xml"
 ```
@@ -603,6 +653,7 @@ Koda injects two variables into that compose run:
 | `KODA_VERSIONS_DIR` | Override path to an external `versions/` directory |
 | `KODA_CACHE_DIR` | Override the spec-assets cache root (defaults to XDG cache) |
 | `KODA_KONG_EE_SOURCE_DIR` | Local `kong-ee` checkout for `dev-ee` workflows |
+| `KODA_CUSTOM_CA_CERT` | Path to custom CA certificate in PEM format (equivalent to `--custom-ca-cert`) |
 | `KONG_IMAGE` | Custom Kong base image, equivalent to `--kong-image` |
 | `KONG_LICENSE_DATA` | Enterprise license data |
 | `DOCKER_HOST` | Explicit Docker endpoint override |
