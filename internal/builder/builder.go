@@ -242,7 +242,7 @@ func ExportDockerfile(destPath, baseImage, templatePath string) error {
 			return fmt.Errorf("reading template Dockerfile %s: %w", templatePath, err)
 		}
 	}
-	contentBytes = ensureCustomCACertDockerfile(contentBytes)
+	contentBytes = ensureCustomCACertDockerfile(contentBytes, "")
 
 	content := strings.ReplaceAll(
 		string(contentBytes),
@@ -267,7 +267,15 @@ func buildImage(ctx context.Context, cli *dockerclient.Client, baseImage, testIm
 		dockerfileBytes = dockerfile
 		log.Debugf("Using embedded Dockerfile.test")
 	}
-	dockerfileBytes = ensureCustomCACertDockerfile(dockerfileBytes)
+	baseUser := ""
+	if !bytes.Contains(dockerfileBytes, []byte(cacert.BuildArgEnabled)) {
+		var err error
+		baseUser, err = imageDefaultUser(ctx, cli, baseImage)
+		if err != nil {
+			return fmt.Errorf("inspecting base image %s: %w", baseImage, err)
+		}
+	}
+	dockerfileBytes = ensureCustomCACertDockerfile(dockerfileBytes, baseUser)
 
 	buildCtx, err := buildContext(dockerfileBytes, customCACert)
 	if err != nil {
@@ -380,12 +388,12 @@ func imageMatchesCustomCACertLabel(labels map[string]string, customCACert *cacer
 	return labels[cacert.ImageLabelSHA256] == desiredSHA
 }
 
-func ensureCustomCACertDockerfile(df []byte) []byte {
+func legacyEnsureCustomCACertDockerfile(df []byte) []byte {
 	if bytes.Contains(df, []byte(cacert.BuildArgEnabled)) {
 		return df
 	}
 
-	snippet := customCACertDockerfileSnippet()
+	snippet := legacyCustomCACertDockerfileSnippet()
 	lines := strings.SplitAfter(string(df), "\n")
 	insertAfterFrom := -1
 	offset := 0
@@ -418,7 +426,7 @@ func insertDockerfileSnippet(df []byte, offset int, snippet []byte) []byte {
 	return out
 }
 
-func customCACertDockerfileSnippet() []byte {
+func legacyCustomCACertDockerfileSnippet() []byte {
 	return []byte(fmt.Sprintf("ARG %s=%s\nCOPY %s %s\nRUN set -eux \\\n+    && if [ \"${%s}\" = \"%s\" ]; then \\\n+           install_dir=/usr/local/share/ca-certificates; \\\n+           if grep -q -i -E 'rhel|centos|almalinux|rocky' /etc/os-release 2>/dev/null; then \\\n+               install_dir=/etc/pki/ca-trust/source/anchors; \\\n+           fi; \\\n+           install -D -m 0644 %s \"${install_dir}/%s\"; \\\n+           if command -v update-ca-certificates >/dev/null 2>&1; then \\\n+               update-ca-certificates; \\\n+           elif command -v update-ca-trust >/dev/null 2>&1; then \\\n+               update-ca-trust extract; \\\n+           else \\\n+               echo \"warning: no CA update command found\" >&2; \\\n+           fi; \\\n+       fi\n",
 		cacert.BuildArgEnabled,
 		cacert.DisabledBuildArgValue,
@@ -429,6 +437,116 @@ func customCACertDockerfileSnippet() []byte {
 		cacert.BuildStagePath,
 		cacert.FileName,
 	))
+}
+
+func imageDefaultUser(ctx context.Context, cli *dockerclient.Client, imageRef string) (string, error) {
+	inspect, _, err := cli.ImageInspectWithRaw(ctx, imageRef)
+	if err != nil {
+		return "", err
+	}
+	if inspect.Config == nil {
+		return "", nil
+	}
+	return strings.TrimSpace(inspect.Config.User), nil
+}
+
+func ensureCustomCACertDockerfile(df []byte, baseUser string) []byte {
+	if bytes.Contains(df, []byte(cacert.BuildArgEnabled)) {
+		return df
+	}
+
+	snippet := customCACertDockerfileSnippet()
+	lines := strings.SplitAfter(string(df), "\n")
+	insertAfterFrom := -1
+	firstUserOffset := -1
+	offset := 0
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		upper := strings.ToUpper(trimmed)
+		if strings.HasPrefix(upper, "FROM ") && insertAfterFrom < 0 {
+			insertAfterFrom = offset + len(line)
+		}
+		if strings.HasPrefix(upper, "USER ") {
+			if firstUserOffset < 0 {
+				firstUserOffset = offset
+			}
+			if userDirectiveRunsAsRoot(trimmed) {
+				return insertDockerfileSnippet(df, offset+len(line), snippet)
+			}
+		}
+		offset += len(line)
+	}
+
+	prefixed := append([]byte("USER root\n"), snippet...)
+	if firstUserOffset >= 0 {
+		return insertDockerfileSnippet(df, firstUserOffset, prefixed)
+	}
+	if restoreUserDirective(baseUser) != "" {
+		prefixed = append(prefixed, []byte(restoreUserDirective(baseUser)+"\n")...)
+	}
+	if insertAfterFrom >= 0 {
+		return insertDockerfileSnippet(df, insertAfterFrom, prefixed)
+	}
+	if len(df) > 0 && df[len(df)-1] != '\n' {
+		df = append(df, '\n')
+	}
+	return append(df, prefixed...)
+}
+
+func userDirectiveRunsAsRoot(line string) bool {
+	fields := strings.Fields(line)
+	if len(fields) < 2 {
+		return false
+	}
+	user, _, _ := strings.Cut(strings.Trim(fields[1], `"'`), ":")
+	return user == "root" || user == "0"
+}
+
+func restoreUserDirective(baseUser string) string {
+	trimmed := strings.TrimSpace(baseUser)
+	if trimmed == "" {
+		return ""
+	}
+	if userDirectiveRunsAsRoot("USER " + trimmed) {
+		return ""
+	}
+	return "USER " + trimmed
+}
+
+func legacyCustomCACertDockerfileSnippetV2() []byte {
+	return []byte(fmt.Sprintf("ARG %s=%s\nCOPY %s %s\nRUN set -eux \\\n+    && if [ \"${%s}\" = \"%s\" ]; then \\\n+           install_dir=/usr/local/share/ca-certificates; \\\n+           if grep -q -i -E 'rhel|centos|almalinux|rocky' /etc/os-release 2>/dev/null; then \\\n+               install_dir=/etc/pki/ca-trust/source/anchors; \\\n+           fi; \\\n+           install -D -m 0644 %s \"${install_dir}/%s\"; \\\n+           if command -v update-ca-certificates >/dev/null 2>&1; then \\\n+               update-ca-certificates; \\\n+           elif command -v update-ca-trust >/dev/null 2>&1; then \\\n+               update-ca-trust extract; \\\n+           else \\\n+               echo \"warning: no CA update command found\" >&2; \\\n+           fi; \\\n+       fi\n",
+		cacert.BuildArgEnabled,
+		cacert.DisabledBuildArgValue,
+		cacert.BuildContextPath,
+		cacert.BuildStagePath,
+		cacert.BuildArgEnabled,
+		cacert.EnabledBuildArgValue,
+		cacert.BuildStagePath,
+		cacert.FileName,
+	))
+}
+
+func customCACertDockerfileSnippet() []byte {
+	lines := []string{
+		fmt.Sprintf("ARG %s=%s", cacert.BuildArgEnabled, cacert.DisabledBuildArgValue),
+		fmt.Sprintf("COPY %s %s", cacert.BuildContextPath, cacert.BuildStagePath),
+		"RUN set -eux \\",
+		fmt.Sprintf("    && if [ \"${%s}\" = \"%s\" ]; then \\", cacert.BuildArgEnabled, cacert.EnabledBuildArgValue),
+		"           install_dir=/usr/local/share/ca-certificates; \\",
+		"           if grep -q -i -E 'rhel|centos|almalinux|rocky' /etc/os-release 2>/dev/null; then \\",
+		"               install_dir=/etc/pki/ca-trust/source/anchors; \\",
+		"           fi; \\",
+		fmt.Sprintf("           install -D -m 0644 %s \"${install_dir}/%s\"; \\", cacert.BuildStagePath, cacert.FileName),
+		"           if command -v update-ca-certificates >/dev/null 2>&1; then \\",
+		"               update-ca-certificates; \\",
+		"           elif command -v update-ca-trust >/dev/null 2>&1; then \\",
+		"               update-ca-trust extract; \\",
+		"           else \\",
+		"               echo \"warning: no CA update command found\" >&2; \\",
+		"           fi; \\",
+		"       fi",
+	}
+	return []byte(strings.Join(lines, "\n") + "\n")
 }
 
 // streamBuildOutput parses Docker's JSON build stream, returning the first
