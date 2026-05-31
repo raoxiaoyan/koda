@@ -132,7 +132,11 @@ func TestPluginServerDescriptorDetectsChanges(t *testing.T) {
 	}
 
 	// Changing the target arch changes the descriptor.
-	e.cfg.Gateway.TargetArch = "amd64"
+	overrideArch := "amd64"
+	if e.targetGoArch() == overrideArch {
+		overrideArch = "arm64"
+	}
+	e.cfg.Gateway.TargetArch = overrideArch
 	dArch, err := e.pluginServerDescriptor(plugins)
 	if err != nil {
 		t.Fatal(err)
