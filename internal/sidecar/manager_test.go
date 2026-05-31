@@ -45,7 +45,7 @@ func TestPluginServerEnv(t *testing.T) {
 
 func TestPluginServerStartCmdRedirectsLogsToKongErrorLog(t *testing.T) {
 	got := pluginServerStartCmd(GoBinDir+"/my-go.plugin", "/kong/servroot")
-	for _, want := range []string{"/bin/sh -c", "/kong/servroot/logs/error.log", "/koda/logs/my-go.plugin.log", "tee -a", "2>&1"} {
+	for _, want := range []string{"/bin/sh -c", "/kong/servroot/logs/error.log", "/koda/logs/my-go.plugin.log", "tee -a", "2>&1", "status_file=$(mktemp)", "exit \"$status\""} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("start command %q missing %q", got, want)
 		}
@@ -143,13 +143,5 @@ func TestValidateExternal(t *testing.T) {
 	err := ValidateExternal([]config.PluginConfig{{Name: "py", Type: "python"}})
 	if err == nil || !strings.Contains(err.Error(), "python") {
 		t.Errorf("expected python rejection, got %v", err)
-	}
-}
-
-func TestSortedEnv(t *testing.T) {
-	got := SortedEnv(map[string]string{"B": "2", "A": "1"})
-	want := []string{"A=1", "B=2"}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("SortedEnv = %v, want %v", got, want)
 	}
 }

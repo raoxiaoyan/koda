@@ -339,7 +339,7 @@ What happens on `koda up` / `koda run`:
 3. The binary is seeded into a Docker volume that Kong mounts read-only at `/koda/pluginservers/<name>`.
 4. Koda sets the plugin-server environment so Kong launches it:
    - `KONG_PLUGINSERVER_NAMES=<name>`
-  - `KONG_PLUGINSERVER_<NAME>_START_CMD=/bin/sh -c 'exec /koda/pluginservers/<name> -kong-prefix /kong/servroot >> /kong/servroot/logs/error.log 2>&1'`
+  - `KONG_PLUGINSERVER_<NAME>_START_CMD=/bin/sh -c 'mkdir -p /koda/logs && status_file=$(mktemp) && { /koda/pluginservers/<name> -kong-prefix /kong/servroot 2>&1; printf "%s" $? >"$status_file"; } | tee -a /kong/servroot/logs/error.log /koda/logs/<name>.log >/dev/null; status=$(cat "$status_file"); rm -f "$status_file"; exit "$status"'`
    - `KONG_PLUGINSERVER_<NAME>_QUERY_CMD=/koda/pluginservers/<name> -dump`
    - `KONG_PLUGINSERVER_<NAME>_SOCKET=/kong/servroot/<name>.socket`
    - the plugin name is added to `KONG_PLUGINS` automatically.

@@ -17,7 +17,6 @@ import (
 	"os"
 	"path"
 	"regexp"
-	"sort"
 	"strings"
 
 	"github.com/kong/koda/internal/config"
@@ -141,17 +140,6 @@ const GoBinDir = "/koda/pluginservers"
 // persistent volume for Go plugin stdout/stderr logs.
 const GoLogDir = "/koda/logs"
 
-// SortedEnv returns env as deterministic "K=V" pairs (used by callers that
-// need stable ordering, e.g. tests and logging).
-func SortedEnv(env map[string]string) []string {
-	out := make([]string, 0, len(env))
-	for k, v := range env {
-		out = append(out, k+"="+v)
-	}
-	sort.Strings(out)
-	return out
-}
-
 func PluginServerLogPath(name string) string {
 	return path.Join(GoLogDir, name+".log")
 }
@@ -160,7 +148,7 @@ func pluginServerStartCmd(bin, prefix string) string {
 	name := path.Base(bin)
 	errorLogPath := path.Join(prefix, "logs", "error.log")
 	persistentLogPath := PluginServerLogPath(name)
-	script := fmt.Sprintf("mkdir -p %s && exec %s -kong-prefix %s 2>&1 | tee -a %s %s >/dev/null",
+	script := fmt.Sprintf("mkdir -p %s && status_file=$(mktemp) && { %s -kong-prefix %s 2>&1; printf '%%s' $? >\"$status_file\"; } | tee -a %s %s >/dev/null; status=$(cat \"$status_file\"); rm -f \"$status_file\"; exit \"$status\"",
 		shellQuote(GoLogDir),
 		shellQuote(bin),
 		shellQuote(prefix),
