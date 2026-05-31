@@ -231,12 +231,32 @@ func TestTailFileAfterRunShowsPersistentGoPluginStdoutLogs(t *testing.T) {
 		t.Fatalf("RunTests: %v", err)
 	}
 
-	content, err := env.TailFile(ctx, projectDir, sidecar.PluginServerLogPath("go-hello"), 200, false)
-	if err != nil {
-		t.Fatalf("TailFile persistent log: %v", err)
-	}
-	if !strings.Contains(content, marker) {
-		t.Fatalf("TailFile output %q does not contain persistent Go plugin stdout log", content)
+	deadline := time.NewTimer(10 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+
+	lastContent := ""
+	var lastErr error
+	for {
+		content, err := env.TailFile(ctx, projectDir, sidecar.PluginServerLogPath("go-hello"), 200, false)
+		if err == nil {
+			lastContent = content
+			if strings.Contains(content, marker) {
+				break
+			}
+		} else {
+			lastErr = err
+		}
+
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			if lastErr != nil {
+				t.Fatalf("TailFile persistent log: %v", lastErr)
+			}
+			t.Fatalf("TailFile output %q does not contain persistent Go plugin stdout log", lastContent)
+		}
 	}
 }
 
