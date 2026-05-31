@@ -90,7 +90,7 @@ func TestCustomCACertIntegration(t *testing.T) {
 		}
 		e.kv.Env.Defaults = make(map[string]string)
 
-		env := e.buildKongEnv(nil)
+		env := e.buildKongEnv()
 		envMap := toEnvMap(env)
 
 		expectedVars := map[string]string{
@@ -121,7 +121,7 @@ func TestCustomCACertIntegration(t *testing.T) {
 		}
 		e.kv.Env.Defaults = make(map[string]string)
 
-		env := e.buildKongEnv(nil)
+		env := e.buildKongEnv()
 		envMap := toEnvMap(env)
 
 		restrictedVars := cacert.RuntimeEnvKeys()

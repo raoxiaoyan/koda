@@ -69,6 +69,42 @@ func TestLoadConfigWithFallbackUsesCurrentDirectoryConfig(t *testing.T) {
 	}
 }
 
+func TestFindVersionsDirUsesFallbackConfigDirectory(t *testing.T) {
+	repoRoot := t.TempDir()
+	projectDir := filepath.Join(t.TempDir(), "plugin")
+	if err := os.MkdirAll(projectDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(projectDir): %v", err)
+	}
+	versionsDir := filepath.Join(repoRoot, "versions")
+	if err := os.MkdirAll(versionsDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(versionsDir): %v", err)
+	}
+	configPath := filepath.Join(repoRoot, "koda.yaml")
+	if err := os.WriteFile(configPath, []byte("version: \"2.0\"\ngateway:\n  version: \"3.9.1.2\"\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile(koda.yaml): %v", err)
+	}
+
+	_, meta, err := loadConfigWithFallback(projectDir, repoRoot, true)
+	if err != nil {
+		t.Fatalf("loadConfigWithFallback: %v", err)
+	}
+
+	got, err := findVersionsDir(versionsDiscoveryRoot(projectDir, meta))
+	if err != nil {
+		t.Fatalf("findVersionsDir: %v", err)
+	}
+	if got != versionsDir {
+		t.Fatalf("versions dir = %q, want %q", got, versionsDir)
+	}
+}
+
+func TestVersionsDiscoveryRootFallsBackToProjectPathWithoutConfig(t *testing.T) {
+	projectDir := t.TempDir()
+	if got := versionsDiscoveryRoot(projectDir, config.LoadMetadata{}); got != projectDir {
+		t.Fatalf("versionsDiscoveryRoot = %q, want %q", got, projectDir)
+	}
+}
+
 func TestResolveAssetsFlagInputsShortcutAlone(t *testing.T) {
 	src, ref, err := resolveAssetsFlagInputs("pongo@master")
 	if err != nil {
@@ -123,6 +159,27 @@ func TestValidateAssetsForBuildWrapsError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "validating test assets") {
 		t.Fatalf("expected wrapped error, got %v", err)
+	}
+}
+
+func TestTailCommandOutputReturnsContentWhenPresent(t *testing.T) {
+	got := tailCommandOutput("hello\n", defaultTailFile, false)
+	if got != "hello\n" {
+		t.Fatalf("tailCommandOutput returned %q, want original content", got)
+	}
+}
+
+func TestTailCommandOutputReportsEmptyContent(t *testing.T) {
+	got := tailCommandOutput("", defaultTailFile, false)
+	if !strings.Contains(got, "No content yet from "+defaultTailFile) {
+		t.Fatalf("expected empty-tail notice, got %q", got)
+	}
+}
+
+func TestTailCommandOutputSuppressesNoticeInFollowMode(t *testing.T) {
+	got := tailCommandOutput("", defaultTailFile, true)
+	if got != "" {
+		t.Fatalf("follow mode should not emit empty-tail notice, got %q", got)
 	}
 }
 

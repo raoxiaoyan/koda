@@ -96,7 +96,7 @@ func TestBuildKongEnvIncludesCAEnvVars(t *testing.T) {
 		kv: kv,
 	}
 
-	env := e.buildKongEnv(nil)
+	env := e.buildKongEnv()
 
 	// Convert to map for easier checking
 	envMap := make(map[string]string)
@@ -131,7 +131,7 @@ func TestBuildKongEnvSkipsCAEnvVarsWhenNotConfigured(t *testing.T) {
 		kv: kv,
 	}
 
-	env := e.buildKongEnv(nil)
+	env := e.buildKongEnv()
 
 	// Convert to map for easier checking
 	envMap := make(map[string]string)

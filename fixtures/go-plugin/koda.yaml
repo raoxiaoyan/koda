@@ -1,0 +1,25 @@
+version: "2.0"
+project: "koda-go-plugin"
+
+gateway:
+  version: "3.9.1.0"
+  edition: "enterprise"
+  license_path: "./license.json"
+
+services:
+  postgres: true
+
+plugins:
+  # A Go plugin built with github.com/Kong/go-pdk. Koda compiles the source in
+  # `path` into a Linux binary inside a golang container, seeds it into a Docker
+  # volume, and points Kong's embedded plugin server at it via KONG_PLUGINSERVER_*.
+  - name: "go-hello"
+    type: "go"
+    path: "."
+
+test:
+  spec_dir: "spec"
+
+output:
+  show_error_log: true
+  error_log_tail: 50

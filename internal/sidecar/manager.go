@@ -1,115 +1,197 @@
-// Package sidecar manages external Plugin Server containers (Go/Python/JS).
-// Phase 1 MVP: lifecycle skeleton; Go sidecar is stubbed for Phase 3.
+// Package sidecar holds the stateless helpers that drive Koda's external
+// plugin-server support (Go today; Python/JS planned).
+//
+// Architecture note: a Go plugin built with github.com/Kong/go-pdk is NOT a
+// separate sidecar container. The plugin compiles to a standalone Linux binary
+// and Kong itself launches it via KONG_PLUGINSERVER_* env vars (start_cmd /
+// query_cmd / socket); Kong opens a unix socket in its prefix and speaks
+// MessagePack-RPC to the process. So Koda only needs to (1) build the binary
+// for the container architecture, (2) deliver it into the Kong container, and
+// (3) emit the env vars below. The Docker orchestration that builds and
+// delivers the binary lives in internal/runtime/pluginserver.go; the pure,
+// unit-testable bits live here.
 package sidecar
 
 import (
-	"context"
 	"fmt"
+	"os"
+	"path"
+	"regexp"
+	"sort"
+	"strings"
 
-	"github.com/docker/docker/api/types/container"
-	dockerclient "github.com/docker/docker/client"
 	"github.com/kong/koda/internal/config"
-	"github.com/kong/koda/internal/log"
 )
 
-// Manager handles the lifecycle of all sidecar containers for a test environment.
-type Manager struct {
-	cli         *dockerclient.Client
-	networkName string
-	sidecars    []*Sidecar
-}
+// DefaultGoImage is used when a plugin's go.mod has no parseable `go` directive.
+const DefaultGoImage = "golang:1.22"
 
-// Sidecar represents one running Plugin Server container.
-type Sidecar struct {
-	Plugin      config.PluginConfig
-	ContainerID string
-	SocketPath  string
-}
+// goDirectiveRe matches the `go 1.x` / `go 1.x.y` directive in a go.mod file.
+var goDirectiveRe = regexp.MustCompile(`(?m)^\s*go\s+(\d+)\.(\d+)(?:\.\d+)?\s*$`)
 
-// New creates a Manager for the given Docker network.
-func New(cli *dockerclient.Client, networkName string) *Manager {
-	return &Manager{cli: cli, networkName: networkName}
-}
-
-// StartAll starts a sidecar for each external plugin and returns env vars
-// that must be injected into the Kong container.
-func (m *Manager) StartAll(ctx context.Context, cfg *config.ProjectConfig, projectPath string) (map[string]string, error) {
+// PluginServerEnv returns the KONG_PLUGINSERVER_* environment variables that
+// make Kong launch each Go plugin's binary as an embedded plugin server.
+//
+//	binDir — directory inside the Kong container that holds the built binaries.
+//	prefix — Kong prefix; the socket is created at <prefix>/<name>.socket.
+//
+// Non-Go plugins are ignored here (rejected earlier with a clear error).
+func PluginServerEnv(plugins []config.PluginConfig, prefix, binDir string) map[string]string {
 	env := map[string]string{}
-	external := cfg.ExternalPlugins()
-	if len(external) == 0 {
-		return env, nil
-	}
-
-	log.Step("Starting %d external plugin sidecar(s)", len(external))
-	for _, p := range external {
-		sc, pluginEnv, err := m.startOne(ctx, p, projectPath)
-		if err != nil {
-			return nil, fmt.Errorf("starting sidecar for %s: %w", p.Name, err)
+	var names []string
+	for _, p := range plugins {
+		if p.Type != "go" {
+			continue
 		}
-		m.sidecars = append(m.sidecars, sc)
-		for k, v := range pluginEnv {
-			env[k] = v
+		names = append(names, p.Name)
+		key := envKey(p.Name)
+		bin := binDir + "/" + p.Name
+		// go-pdk derives its listening socket as <-kong-prefix>/<name>.socket
+		// (default /usr/local/kong). Pass -kong-prefix so the plugin listens on
+		// exactly the socket Kong connects to (KONG_PLUGINSERVER_<N>_SOCKET).
+		// Wrap the start command in a shell so plugin stdout/stderr lands in the
+		// Kong error log that `koda tail` follows by default.
+		env[fmt.Sprintf("KONG_PLUGINSERVER_%s_START_CMD", key)] = pluginServerStartCmd(bin, prefix)
+		env[fmt.Sprintf("KONG_PLUGINSERVER_%s_QUERY_CMD", key)] = pluginServerQueryCmd(bin, prefix)
+		env[fmt.Sprintf("KONG_PLUGINSERVER_%s_SOCKET", key)] = prefix + "/" + p.Name + ".socket"
+	}
+	if len(names) > 0 {
+		env["KONG_PLUGINSERVER_NAMES"] = strings.Join(names, ",")
+	}
+	return env
+}
+
+// GoImageFromGoMod reads the `go` directive from goModPath and returns the
+// matching golang Docker image (e.g. "golang:1.22"). It falls back to
+// DefaultGoImage when the file is missing, unreadable, or has no directive.
+func GoImageFromGoMod(goModPath string) string {
+	data, err := os.ReadFile(goModPath)
+	if err != nil {
+		return DefaultGoImage
+	}
+	m := goDirectiveRe.FindSubmatch(data)
+	if m == nil {
+		return DefaultGoImage
+	}
+	return fmt.Sprintf("golang:%s.%s", m[1], m[2])
+}
+
+// BuildArgs returns the shell command (as ["sh", "-c", script]) that builds the
+// plugin binary to outPath inside the golang build container.
+//
+// Default: a static cross-compile (CGO disabled) for linux/<goarch>, which lets
+// the golang container run on the host's native platform without qemu. When
+// p.BuildCmd is set it is used verbatim instead, with the target output path
+// exported as $KODA_PLUGIN_OUTPUT and GOOS/GOARCH pre-set in the environment.
+func BuildArgs(p config.PluginConfig, goarch, outPath string) []string {
+	if strings.TrimSpace(p.BuildCmd) != "" {
+		script := fmt.Sprintf(
+			"export KODA_PLUGIN_OUTPUT=%s GOOS=linux GOARCH=%s CGO_ENABLED=0 && cd /src && %s",
+			shellQuote(outPath), goarch, p.BuildCmd,
+		)
+		return []string{"sh", "-c", script}
+	}
+	script := fmt.Sprintf(
+		"cd /src && CGO_ENABLED=0 GOOS=linux GOARCH=%s go build -o %s .",
+		goarch, shellQuote(outPath),
+	)
+	return []string{"sh", "-c", script}
+}
+
+// PluginServerConfig returns the kong.conf-style plugin-server settings used by
+// spec.helpers.start_kong during tests. Koda writes these into the temporary
+// kong_tests.conf so specs do not need to hardcode pluginserver_* paths.
+func PluginServerConfig(plugins []config.PluginConfig, prefix, binDir string) map[string]string {
+	conf := map[string]string{}
+	var names []string
+	for _, p := range plugins {
+		if p.Type != "go" {
+			continue
 		}
-		log.Success("Sidecar ready: %s (%s)", p.Name, p.Type)
+		names = append(names, p.Name)
+		key := strings.ToLower(envKey(p.Name))
+		bin := binDir + "/" + p.Name
+		conf[fmt.Sprintf("pluginserver_%s_start_cmd", key)] = pluginServerStartCmd(bin, prefix)
+		conf[fmt.Sprintf("pluginserver_%s_query_cmd", key)] = pluginServerQueryCmd(bin, prefix)
+		conf[fmt.Sprintf("pluginserver_%s_socket", key)] = prefix + "/" + p.Name + ".socket"
 	}
-	return env, nil
+	if len(names) > 0 {
+		conf["pluginserver_names"] = strings.Join(names, ",")
+	}
+	return conf
 }
 
-// StopAll removes all sidecar containers.
-func (m *Manager) StopAll(ctx context.Context) {
-	for _, sc := range m.sidecars {
-		if sc.ContainerID != "" {
-			m.cli.ContainerRemove(ctx, sc.ContainerID, container.RemoveOptions{Force: true}) //nolint:errcheck
+// ValidateExternal returns an error for external plugin types Koda cannot yet
+// build. Only "go" is supported in Phase 3.
+func ValidateExternal(plugins []config.PluginConfig) error {
+	for _, p := range plugins {
+		if p.Type == "go" {
+			continue
 		}
+		return fmt.Errorf("plugin %q: type %q is not supported yet (Phase 3 currently supports Go plugins only)", p.Name, p.Type)
 	}
-	m.sidecars = nil
+	return nil
 }
 
-func (m *Manager) startOne(ctx context.Context, p config.PluginConfig, projectPath string) (*Sidecar, map[string]string, error) {
-	switch p.Type {
-	case "go":
-		return m.startGo(ctx, p, projectPath)
-	case "python":
-		return m.startPython(p)
-	case "javascript":
-		return m.startJavaScript(p)
-	default:
-		return nil, nil, fmt.Errorf("unsupported plugin type %q", p.Type)
+// GoBinDir is the directory inside the Kong container where Koda mounts the
+// built plugin-server binaries (read-only).
+const GoBinDir = "/koda/pluginservers"
+
+// GoLogDir is the directory inside the Kong container where Koda mounts a
+// persistent volume for Go plugin stdout/stderr logs.
+const GoLogDir = "/koda/logs"
+
+// SortedEnv returns env as deterministic "K=V" pairs (used by callers that
+// need stable ordering, e.g. tests and logging).
+func SortedEnv(env map[string]string) []string {
+	out := make([]string, 0, len(env))
+	for k, v := range env {
+		out = append(out, k+"="+v)
 	}
+	sort.Strings(out)
+	return out
 }
 
-// startGo is a Phase 3 stub.
-func (m *Manager) startGo(_ context.Context, p config.PluginConfig, _ string) (*Sidecar, map[string]string, error) {
-	log.Debugf("Go plugin %s: sidecar injection planned for Phase 3", p.Name)
-	socketPath := fmt.Sprintf("/tmp/%s.sock", p.Name)
-	env := map[string]string{
-		"KONG_PLUGIN_SERVER_NAMES": p.Name,
-		fmt.Sprintf("KONG_PLUGINSERVER_%s_SOCKET", envKey(p.Name)): socketPath,
-	}
-	return &Sidecar{Plugin: p, SocketPath: socketPath}, env, nil
+func PluginServerLogPath(name string) string {
+	return path.Join(GoLogDir, name+".log")
 }
 
-func (m *Manager) startPython(p config.PluginConfig) (*Sidecar, map[string]string, error) {
-	log.Warnf("Python plugin %s: sidecar support planned for Phase 3", p.Name)
-	return &Sidecar{Plugin: p}, map[string]string{}, nil
+func pluginServerStartCmd(bin, prefix string) string {
+	name := path.Base(bin)
+	errorLogPath := path.Join(prefix, "logs", "error.log")
+	persistentLogPath := PluginServerLogPath(name)
+	script := fmt.Sprintf("mkdir -p %s && exec %s -kong-prefix %s 2>&1 | tee -a %s %s >/dev/null",
+		shellQuote(GoLogDir),
+		shellQuote(bin),
+		shellQuote(prefix),
+		shellQuote(errorLogPath),
+		shellQuote(persistentLogPath),
+	)
+	return "/bin/sh -c " + shellQuote(script)
 }
 
-func (m *Manager) startJavaScript(p config.PluginConfig) (*Sidecar, map[string]string, error) {
-	log.Warnf("JavaScript plugin %s: sidecar support planned for Phase 3", p.Name)
-	return &Sidecar{Plugin: p}, map[string]string{}, nil
+func pluginServerQueryCmd(bin, prefix string) string {
+	return bin + " -kong-prefix " + prefix + " -dump"
 }
 
+// envKey normalizes a plugin name into the token Kong expects inside
+// KONG_PLUGINSERVER_<TOKEN>_* (uppercase, '-'/'.' → '_').
 func envKey(name string) string {
-	result := ""
+	var b strings.Builder
 	for _, c := range name {
 		switch {
 		case c == '-' || c == '.':
-			result += "_"
+			b.WriteByte('_')
 		case c >= 'a' && c <= 'z':
-			result += string(c - 32)
+			b.WriteRune(c - 32)
 		default:
-			result += string(c)
+			b.WriteRune(c)
 		}
 	}
-	return result
+	return b.String()
+}
+
+// shellQuote single-quotes a string for safe embedding in an sh -c script.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

@@ -13,6 +13,7 @@ Koda is a Go-based workbench for Kong plugin development. It follows the same co
 - [Version and edition selection](#version-and-edition-selection)
 - [Custom Kong images](#custom-kong-images)
 - [Test dependencies and custom services](#test-dependencies-and-custom-services)
+- [Go plugins](#go-plugins)
 - [Spec assets and cache](#spec-assets-and-cache)
 - [Debugging](#debugging)
 - [Using Koda in kong-ee](#using-koda-in-kong-ee)
@@ -317,6 +318,38 @@ Each `services.custom.<name>` entry is passed through to `docker compose` as a s
 
 Use `${KODA_PROJECT}` for host-side paths inside `volumes`; plain relative paths are not rewritten to the plugin root.
 
+## Go plugins
+
+Koda can build and run Kong plugins written in Go with [github.com/Kong/go-pdk](https://github.com/Kong/go-pdk). A Go plugin is **not** a separate container: go-pdk compiles it to a standalone binary that Kong launches as an embedded *plugin server* and talks to over a unix socket. Koda automates the build-and-wire steps.
+
+Declare the plugin with `type: go`:
+
+```yaml
+plugins:
+  - name: "go-hello"      # must match the plugin server name Kong expects
+    type: "go"
+    path: "."             # directory containing the plugin's go.mod / main.go
+    # build_cmd: "..."    # optional: override the default `go build`
+```
+
+What happens on `koda up` / `koda run`:
+
+1. Koda reads the plugin's `go.mod` `go` directive to choose a matching `golang:<version>` build image (falls back to `golang:1.22`).
+2. It compiles the source inside that container as a static `linux/<arch>` binary (`CGO_ENABLED=0`; arch follows `gateway.target_arch` or the host), caching the Go module/build cache in a shared `koda-go-build-cache` volume so rebuilds stay fast.
+3. The binary is seeded into a Docker volume that Kong mounts read-only at `/koda/pluginservers/<name>`.
+4. Koda sets the plugin-server environment so Kong launches it:
+   - `KONG_PLUGINSERVER_NAMES=<name>`
+  - `KONG_PLUGINSERVER_<NAME>_START_CMD=/bin/sh -c 'exec /koda/pluginservers/<name> -kong-prefix /kong/servroot >> /kong/servroot/logs/error.log 2>&1'`
+   - `KONG_PLUGINSERVER_<NAME>_QUERY_CMD=/koda/pluginservers/<name> -dump`
+   - `KONG_PLUGINSERVER_<NAME>_SOCKET=/kong/servroot/<name>.socket`
+   - the plugin name is added to `KONG_PLUGINS` automatically.
+
+This means logs written by the Go plugin process itself (for example via the Go standard library logger or `fmt.Println`) are appended to Kong's `error.log`, so `koda tail` can show them alongside Kong-side logs. Koda also writes the same stream to a persistent per-plugin file under `/koda/logs/<name>.log`, which survives `spec.helpers.stop_kong()` cleanup, so after a successful run you can still inspect it with `koda tail --file /koda/logs/<name>.log`. During `koda run`, Koda also writes the matching `pluginserver_*` settings into the temporary `kong_tests.conf` used by `spec.helpers.start_kong`, so specs normally only need `plugins = "bundled,<name>"`. Logs emitted through `kong.Log.*` already flow back through the PDK bridge.
+
+Rebuilds are skipped when the sources and target arch are unchanged. No Go toolchain is required on the host — the build runs entirely in Docker. Set `build_cmd` to customize the build; the target output path is exported to it as `$KODA_PLUGIN_OUTPUT` with `GOOS`/`GOARCH`/`CGO_ENABLED` pre-set.
+
+> Python and JavaScript plugin servers are planned; declaring them today produces a clear "not supported yet" error.
+
 ## Spec assets and cache
 
 The Kong spec tree (`helpers`, `fixtures`, `bin/busted`) is not baked into the test image. Koda materializes it into a host-side cache at runtime, syncs that cache into a Docker-managed assets volume, and mounts that volume at `/kong` inside containers. This keeps the test image small, makes it easy to swap which spec sources you test against, and lets you edit a local Kong checkout and rerun tests without rebuilding.
@@ -602,8 +635,9 @@ matrix:
 
 plugins:
   - name: "my-plugin"
-    type: "lua"
+    type: "lua"             # lua (default) | go (see "Go plugins")
     path: "."
+    # build_cmd: "..."      # go plugins only: override the default `go build`
 
 services:
   postgres: true
@@ -664,5 +698,5 @@ Koda injects two variables into that compose run:
 |-------|--------|
 | **Phase 1 MVP** | up, run, down, exec, tail, doctor, init; version registry; charmbracelet/log |
 | **Phase 2 Stabilization** | concurrent matrix testing; JUnit XML; stronger error classification |
-| **Phase 3 Multi-language** | Go, Python, and JS sidecars; multi-architecture support; GoReleaser release flow |
+| **Phase 3 Multi-language** | ✅ Go plugin servers (go-pdk); Python and JS sidecars; multi-architecture support; GoReleaser release flow |
 | **Phase 4 GA** | richer `koda init` scaffolding; Pongo migration tooling; polished distribution story |
