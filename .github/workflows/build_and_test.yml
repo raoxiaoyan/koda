@@ -1,0 +1,34 @@
+name: build_and_test
+
+# Orchestrator: triggers live here only. Each category is a reusable
+# workflow in build_and_test__<category>.yml so they can also be run
+# individually via workflow_dispatch.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    uses: ./.github/workflows/build_and_test__unit.yml
+
+  cli-commands:
+    uses: ./.github/workflows/build_and_test__cli_commands.yml
+
+  cache:
+    uses: ./.github/workflows/build_and_test__cache.yml
+
+  assets:
+    uses: ./.github/workflows/build_and_test__assets.yml
+
+  custom-service:
+    uses: ./.github/workflows/build_and_test__custom_service.yml
+
+  pluginserver:
+    uses: ./.github/workflows/build_and_test__pluginserver.yml
