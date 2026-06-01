@@ -1,6 +1,6 @@
 // Package main is a minimal Kong Go plugin built with github.com/Kong/go-pdk.
 // Koda compiles it into a standalone binary that Kong launches as an embedded
-// plugin server (see internal/sidecar and internal/runtime/pluginserver.go).
+// plugin server (see internal/pluginserver and internal/runtime/pluginserver.go).
 package main
 
 import (

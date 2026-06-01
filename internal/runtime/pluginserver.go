@@ -31,6 +31,13 @@ const pluginServerDescriptorLabel = "koda.pluginserver-descriptor"
 
 // goBuildCacheVolume is a koda-global volume (shared across namespaces) that
 // caches the Go module download + build cache so plugin rebuilds stay fast.
+//
+// It is intentionally shared by every project: concurrent koda invocations (or
+// parallel CI jobs) may build against it at once. This relies on the Go
+// toolchain's own locking of GOMODCACHE/GOCACHE for safe concurrent access; the
+// worst case from contention is a redundant rebuild, never a corrupt artifact
+// (the plugin-server volume that Kong consumes is per-namespace and only
+// published after a clean build via seedPluginServerVolume).
 const goBuildCacheVolume = "koda-go-build-cache"
 
 func (e *Environment) pluginServerVolumeName() string {
@@ -226,7 +233,11 @@ func (e *Environment) pluginServerDescriptor(plugins []config.PluginConfig) (str
 }
 
 // fingerprintTree writes a stable fingerprint of every regular file under root
-// (sorted by relative path) into h.
+// (sorted by relative path) into h. The fingerprint keys on size + modtime
+// rather than file contents: this is deliberately conservative — a touch with
+// no content change forces a rebuild, and modtimes that differ across a fresh
+// checkout/clone will miss the cache. We accept those redundant rebuilds to
+// keep fingerprinting cheap (no full re-read/hash of every source file).
 func fingerprintTree(h io.Writer, root string) error {
 	type entry struct {
 		rel  string
