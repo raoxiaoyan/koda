@@ -16,6 +16,7 @@ import (
 	dockerclient "github.com/docker/docker/client"
 	"github.com/spf13/cobra"
 
+	"github.com/kong/koda/internal/assets"
 	"github.com/kong/koda/internal/builder"
 	"github.com/kong/koda/internal/buildinfo"
 	"github.com/kong/koda/internal/cacert"
@@ -959,6 +960,25 @@ func newDoctorCmd() *cobra.Command {
 					log.Error("Could not resolve Kong version", "err", resolvedErr)
 					allOK = false
 				} else {
+					edition := assets.EditionOSS
+					if strings.EqualFold(strings.TrimSpace(e.cfg.Gateway.Edition), "enterprise") {
+						edition = assets.EditionEnterprise
+					}
+					det := assets.DetectSource(assets.DetectInput{
+						Source:      strings.ToLower(strings.TrimSpace(e.cfg.Assets.Source)),
+						Ref:         strings.TrimSpace(e.cfg.Assets.Ref),
+						Path:        strings.TrimSpace(e.cfg.Assets.Path),
+						IsDevEE:     resolvedKV.Version == versions.DevelopmentEEVersionAlias,
+						IsDevAlias:  resolvedKV.IsDevelopmentAlias(),
+						Edition:     edition,
+						ProjectPath: e.projectPath,
+					})
+					sourceSuffix := ""
+					if det.Source == assets.SourceLocal {
+						sourceSuffix = ":" + det.Mode.String()
+					}
+					log.Info("Assets source", "source", string(det.Source)+sourceSuffix, "reason", det.Reason)
+
 					runtimeEnv, envErr := e.makeEnv(resolvedKV)
 					if envErr != nil {
 						log.Error("Could not prepare runtime environment", "err", envErr)

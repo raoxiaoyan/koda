@@ -3,8 +3,6 @@ package runtime
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 
 	dockerclient "github.com/docker/docker/client"
@@ -96,78 +94,19 @@ func sourceList() string {
 	return strings.Join(out, ", ")
 }
 
-// detectAssetsSource picks the source, sub-mode, and any auto-detected path.
-// It is deliberately pure (never mutates e.cfg) so it is safe to call multiple
-// times and easy to test.
+// detectAssetsSource delegates to assets.DetectSource, adapting the result to
+// the internal resolution type. It is deliberately pure (never mutates e.cfg).
 func (e *Environment) detectAssetsSource(explicit string) resolution {
-	pathSet := strings.TrimSpace(e.cfg.Assets.Path) != ""
-	refSet := strings.TrimSpace(e.cfg.Assets.Ref) != ""
-
-	if explicit != "" {
-		src := assets.Source(explicit)
-		if src == assets.SourceLocal {
-			mode, autoPath, reason := e.pickLocalMode(pathSet, refSet)
-			return resolution{source: assets.SourceLocal, mode: mode, autoPath: autoPath, reason: reason}
-		}
-		return resolution{source: src, reason: "explicit, via --assets / koda.yaml assets"}
-	}
-
-	// dev / dev-ee aliases imply local assets. The runtime auto-pins the ref
-	// from the base image's revision label later, so we report snapshot mode
-	// here even though we haven't read the label yet.
-	switch {
-	case e.kv.Version == "dev-ee":
-		return resolution{source: assets.SourceLocal, mode: assets.ModeSnapshot, reason: "dev-ee alias → local kong-ee snapshot"}
-	case e.kv.IsDevelopmentAlias():
-		return resolution{source: assets.SourceLocal, mode: assets.ModeSnapshot, reason: "dev alias → local kong snapshot"}
-	}
-
-	// Sibling auto-detection (snapshot only): we only promote to local when
-	// the user has supplied an explicit ref. Without one we have no git
-	// revision to extract and live mode wasn't asked for either.
-	if refSet {
-		if dir, ok := e.detectSiblingCheckout(); ok {
-			return resolution{
-				source:   assets.SourceLocal,
-				mode:     assets.ModeSnapshot,
-				autoPath: dir,
-				reason:   fmt.Sprintf("auto-detected local %s checkout at %s", currentEdition(e).Repo(), dir),
-			}
-		}
-	}
-
-	return resolution{source: assets.SourcePongo, reason: "default for non-dev versions"}
-}
-
-// pickLocalMode applies the (path, ref) matrix when the user explicitly chose
-// source: local.
-func (e *Environment) pickLocalMode(pathSet, refSet bool) (assets.LocalMode, string, string) {
-	switch {
-	case pathSet && refSet:
-		return assets.ModeSnapshot, "", "explicit local (snapshot: path + ref)"
-	case pathSet && !refSet:
-		return assets.ModeLive, "", "explicit local (live: path only)"
-	case !pathSet && refSet:
-		return assets.ModeRemote, "", "explicit local (remote: ref only)"
-	}
-	// Both unset → auto-detect sibling checkout, fall through to live mode.
-	if dir, ok := e.detectSiblingCheckout(); ok {
-		return assets.ModeLive, dir, fmt.Sprintf("explicit local (auto: sibling %s at %s → live)", currentEdition(e).Repo(), dir)
-	}
-	return assets.ModeLive, "", "explicit local (auto)"
-}
-
-// detectSiblingCheckout consults the edition-appropriate env var first, then
-// falls back to a sibling `<project>/../{kong|kong-ee}/.git` directory.
-func (e *Environment) detectSiblingCheckout() (string, bool) {
-	edition := currentEdition(e)
-	envVar := "KODA_KONG_SOURCE_DIR"
-	repo := "kong"
-	if edition == assets.EditionEnterprise {
-		envVar = "KODA_KONG_EE_SOURCE_DIR"
-		repo = "kong-ee"
-	}
-	return detectLocalKongCheckout(envVar, e.projectPath(), repo)
+	res := assets.DetectSource(assets.DetectInput{
+		Source:      explicit,
+		Ref:         strings.TrimSpace(e.cfg.Assets.Ref),
+		Path:        strings.TrimSpace(e.cfg.Assets.Path),
+		IsDevEE:     e.kv.Version == "dev-ee",
+		IsDevAlias:  e.kv.IsDevelopmentAlias(),
+		Edition:     currentEdition(e),
+		ProjectPath: e.project,
+	})
+	return resolution{source: res.Source, mode: res.Mode, autoPath: res.AutoPath, reason: res.Reason}
 }
 
 // currentEdition is shorthand: enterprise iff cfg.Gateway.Edition is the
@@ -177,38 +116,6 @@ func currentEdition(e *Environment) assets.Edition {
 		return assets.EditionEnterprise
 	}
 	return assets.EditionOSS
-}
-
-// detectLocalKongCheckout returns the absolute path of a sibling Kong source
-// checkout when one is available. It checks the env var override first, then
-// looks for `<projectParent>/<repoSlug>/.git`. The boolean is false when no
-// checkout can be found.
-func detectLocalKongCheckout(envVar, projectPath, repoSlug string) (string, bool) {
-	if v := strings.TrimSpace(os.Getenv(envVar)); v != "" {
-		if abs, err := filepath.Abs(v); err == nil {
-			if _, err := os.Stat(filepath.Join(abs, ".git")); err == nil {
-				return abs, true
-			}
-		}
-	}
-	if projectPath == "" {
-		return "", false
-	}
-	candidate := filepath.Join(filepath.Dir(projectPath), repoSlug)
-	if _, err := os.Stat(filepath.Join(candidate, ".git")); err == nil {
-		abs, err := filepath.Abs(candidate)
-		if err != nil {
-			return "", false
-		}
-		return abs, true
-	}
-	return "", false
-}
-
-// projectPath returns the absolute plugin project root recorded on the
-// Environment. Auto-detection uses it to locate sibling Kong source checkouts.
-func (e *Environment) projectPath() string {
-	return e.project
 }
 
 func (e *Environment) buildLocalProvider(ctx context.Context, cache *assets.Cache, mode assets.LocalMode, repoPath string) (assets.Provider, error) {
