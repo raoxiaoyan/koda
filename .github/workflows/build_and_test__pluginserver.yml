@@ -1,12 +1,8 @@
 name: build_and_test / pluginserver
 
-# Plugin Server (sidecar) smoke for Go/Python/JS plugins.
-#
-# TODO(Phase 3): the sidecar manager (internal/sidecar/manager.go) is not yet
-# wired into `koda up`. Once it lands, drop the `if: false` guard and replace
-# the placeholder below with a real build/up/run against a pluginserver
-# fixture, asserting the KONG_PLUGINSERVER_<name>_SOCKET env wiring and a
-# successful request through the embedded plugin.
+# Plugin Server (sidecar) smoke for Go plugins built with go-pdk: koda builds
+# the plugin into a volume, wires the plugin-server env, starts Kong, and the
+# spec asserts the injected header. Also covers the build-failure error path.
 
 on:
   workflow_call:
@@ -19,8 +15,6 @@ jobs:
   pluginserver:
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    # Guarded off until the sidecar feature is implemented (Phase 3).
-    if: false
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -28,5 +22,45 @@ jobs:
       - name: Set up koda
         uses: ./.github/actions/setup-koda
 
-      - name: Placeholder
-        run: echo "pluginserver smoke not implemented yet (Phase 3)"
+      # Happy path: koda builds the go-pdk plugin into a volume, wires the
+      # plugin-server env, starts Kong, and the spec asserts the injected header.
+      - name: Go plugin up (builds the binary in a golang container)
+        run: ./bin/koda up -C "$PWD/fixtures/go-plugin"
+
+      - name: Plugin-server volume was seeded
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker volume ls --format '{{.Name}}' | tee /tmp/volumes.txt
+          grep -q 'pluginservers' /tmp/volumes.txt
+
+      - name: Go plugin run
+        run: ./bin/koda run -C "$PWD/fixtures/go-plugin" --auto-up=false -- --output=gtest spec/01-go_spec.lua
+
+      - name: Go plugin down
+        if: always()
+        run: ./bin/koda down -C "$PWD/fixtures/go-plugin"
+
+      # Error path: a plugin that fails to compile must fail `koda up` loudly.
+      - name: Go plugin build failure surfaces a clear error
+        shell: bash
+        run: |
+          set -euo pipefail
+          broken="$(mktemp -d)/go-plugin"
+          echo "BROKEN_GO_PLUGIN_DIR=$broken" >> "$GITHUB_ENV"
+          cp -r "$PWD/fixtures/go-plugin" "$broken"
+          printf '\nthis is not valid go\n' >> "$broken/main.go"
+          if ./bin/koda up -C "$broken" 2>/tmp/go-build-fail.txt; then
+            echo "expected koda up to fail for a broken Go plugin" >&2
+            exit 1
+          fi
+          cat /tmp/go-build-fail.txt
+          grep -qi 'build' /tmp/go-build-fail.txt
+
+      - name: Broken Go plugin down
+        if: always()
+        shell: bash
+        run: |
+          if [[ -n "${BROKEN_GO_PLUGIN_DIR:-}" ]]; then
+            ./bin/koda down -C "$BROKEN_GO_PLUGIN_DIR" || true
+          fi
