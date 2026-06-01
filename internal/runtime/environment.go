@@ -1134,19 +1134,20 @@ func (e *Environment) resolveCustomCACert() (*cacert.Resolved, error) {
 
 func (e *Environment) runRuntimeHelper(ctx context.Context, name string, cmd []string) error {
 	containerName := e.ns.ContainerName(name)
-	e.removeContainer(ctx, containerName) //nolint:errcheck
 	kongImage := e.kongImage()
-	resp, err := e.cli.ContainerCreate(ctx, &container.Config{
+	config := &container.Config{
 		Image: kongImage,
 		User:  "root",
 		Cmd:   cmd,
-	}, &container.HostConfig{
+	}
+	hostConfig := &container.HostConfig{
 		Mounts: []mount.Mount{{
 			Type:   mount.TypeVolume,
 			Source: e.runtimeVolumeName(),
 			Target: defaultKongPrefix,
 		}},
-	}, nil, nil, containerName)
+	}
+	resp, err := e.createRuntimeContainer(ctx, containerName, config, hostConfig)
 	if err != nil {
 		return err
 	}
@@ -1168,6 +1169,39 @@ func (e *Environment) runRuntimeHelper(ctx context.Context, name string, cmd []s
 		}
 	}
 	return nil
+}
+
+// createRuntimeContainer removes any container occupying name and creates a
+// fresh one. Docker frees a removed container's name asynchronously, so a
+// create issued right after a force-remove (e.g. a previous helper's deferred
+// cleanup) can still fail with a name conflict; retry until the name is free
+// or the context is done.
+func (e *Environment) createRuntimeContainer(ctx context.Context, name string, config *container.Config, hostConfig *container.HostConfig) (container.CreateResponse, error) {
+	const maxAttempts = 25
+	var lastErr error
+	for range maxAttempts {
+		e.removeContainer(ctx, name) //nolint:errcheck
+		resp, err := e.cli.ContainerCreate(ctx, config, hostConfig, nil, nil, name)
+		if err == nil {
+			return resp, nil
+		}
+		if !isContainerNameConflict(err) {
+			return container.CreateResponse{}, err
+		}
+		lastErr = err
+		select {
+		case <-ctx.Done():
+			return container.CreateResponse{}, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	return container.CreateResponse{}, lastErr
+}
+
+// isContainerNameConflict reports whether err is Docker's "name already in use"
+// conflict, raised when a container name has not yet been released.
+func isContainerNameConflict(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "is already in use")
 }
 
 func (e *Environment) kongMounts(projectPath string, pluginReadOnly bool) []mount.Mount {
