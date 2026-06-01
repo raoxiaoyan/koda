@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	dockertypes "github.com/docker/docker/api/types"
@@ -27,6 +28,7 @@ import (
 	"github.com/kong/koda/internal/cacert"
 	"github.com/kong/koda/internal/config"
 	"github.com/kong/koda/internal/log"
+	"github.com/kong/koda/internal/pluginserver"
 	"github.com/kong/koda/internal/versions"
 	"gopkg.in/yaml.v3"
 )
@@ -53,9 +55,13 @@ type Environment struct {
 	// revisionLabelFn reads org.opencontainers.image.revision from an image.
 	// Defaults to imageRevisionLabel; overridable in tests to avoid Docker calls.
 	revisionLabelFn func(ctx context.Context, cli *dockerclient.Client, ref string) (string, error)
+
+	pluginRegistryOnce sync.Once
+	pluginRegistry     pluginserver.Registry
 }
 
 const defaultKongPrefix = "/kong/servroot"
+const defaultErrorLogPath = defaultKongPrefix + "/logs/error.log"
 
 // NewEnvironment creates an Environment. Call Up() to start containers.
 // projectPath is the absolute plugin project root; pass "" if unknown.
@@ -156,6 +162,11 @@ func (e *Environment) Up(ctx context.Context, projectPath string) error {
 		return fmt.Errorf("runtime volume: %w", err)
 	}
 
+	// Build external (Go) plugin servers into a volume Kong mounts read-only.
+	if err := e.ensurePluginServers(ctx); err != nil {
+		return fmt.Errorf("plugin servers: %w", err)
+	}
+
 	// Migrations
 	if e.cfg.Services.Postgres && e.kv.Migrations.BootstrapRequired {
 		log.Step("Running Kong migrations bootstrap")
@@ -245,6 +256,9 @@ func (e *Environment) RunTests(ctx context.Context, projectPath string, bustedAr
 	if err := e.ensureAssetsVolume(ctx); err != nil {
 		return err
 	}
+	if err := e.ensurePluginServers(ctx); err != nil {
+		return fmt.Errorf("plugin servers: %w", err)
+	}
 	if err := e.clearRuntimeVolume(ctx); err != nil {
 		return fmt.Errorf("resetting Kong runtime volume: %w", err)
 	}
@@ -256,7 +270,7 @@ func (e *Environment) RunTests(ctx context.Context, projectPath string, bustedAr
 	}
 	containerSpecDir := projectRelativePathToContainerPath(specDir)
 
-	setupTestConf := strings.Join([]string{
+	setupTestConfParts := []string{
 		"tmp_conf=/tmp/koda_kong_tests.conf",
 		"cp /kong/spec/kong_tests.conf $tmp_conf",
 		"sed -i 's|^pg_host = .*|pg_host = postgres|' $tmp_conf",
@@ -264,8 +278,12 @@ func (e *Environment) RunTests(ctx context.Context, projectPath string, bustedAr
 		"if grep -q '^pg_user = ' $tmp_conf; then sed -i 's|^pg_user = .*|pg_user = kong|' $tmp_conf; else echo 'pg_user = kong' >> $tmp_conf; fi",
 		"sed -i 's|^pg_password = .*|pg_password = kong|' $tmp_conf",
 		"sed -i 's|^pg_database = .*|pg_database = kong|' $tmp_conf",
-		"export KONG_SPEC_TEST_CONF_PATH=$tmp_conf",
-	}, " && ")
+	}
+	if commands := kongConfOverrideCommands("$tmp_conf", pluginserver.ConfigFromSpecs(e.pluginServerSpecs())); len(commands) > 0 {
+		setupTestConfParts = append(setupTestConfParts, strings.Join(commands, " && "))
+	}
+	setupTestConfParts = append(setupTestConfParts, "export KONG_SPEC_TEST_CONF_PATH=$tmp_conf")
+	setupTestConf := strings.Join(setupTestConfParts, " && ")
 
 	testArgs := []string{"--output=gtest", containerSpecDir}
 
@@ -290,7 +308,7 @@ func (e *Environment) RunTests(ctx context.Context, projectPath string, bustedAr
 	resp, err := e.cli.ContainerCreate(ctx, &container.Config{
 		Image: kongImage,
 		Cmd:   cmd,
-		Env:   e.buildKongEnv(nil),
+		Env:   e.buildKongEnv(),
 	}, &container.HostConfig{
 		Mounts:      mounts,
 		NetworkMode: container.NetworkMode(e.ns.NetworkName()),
@@ -333,6 +351,30 @@ func (e *Environment) RunTests(ctx context.Context, projectPath string, bustedAr
 		}
 	}
 	return nil
+}
+
+func kongConfOverrideCommands(confPath string, overrides map[string]string) []string {
+	if len(overrides) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(overrides))
+	for key := range overrides {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	commands := make([]string, 0, len(keys))
+	for _, key := range keys {
+		commands = append(commands, fmt.Sprintf(
+			"tmp_next=$(mktemp) && grep -v '^%s = ' %s > \"$tmp_next\" || true && printf '%%s = %%s\\n' %s %s >> \"$tmp_next\" && mv \"$tmp_next\" %s",
+			key,
+			confPath,
+			shellQuoteArg(key),
+			shellQuoteArg(overrides[key]),
+			confPath,
+		))
+	}
+	return commands
 }
 
 func normalizeBustedArgs(projectPath string, args []string) []string {
@@ -472,6 +514,9 @@ func (e *Environment) Shell(ctx context.Context, projectPath string) error {
 	if err := e.ensureAssetsVolume(ctx); err != nil {
 		return err
 	}
+	if err := e.ensurePluginServers(ctx); err != nil {
+		return fmt.Errorf("plugin servers: %w", err)
+	}
 	if err := e.prepareRuntimeVolume(ctx); err != nil {
 		return fmt.Errorf("runtime volume: %w", err)
 	}
@@ -480,7 +525,7 @@ func (e *Environment) Shell(ctx context.Context, projectPath string) error {
 	resp, err := e.cli.ContainerCreate(ctx, &container.Config{
 		Image:        kongImage,
 		Cmd:          []string{"/bin/bash"},
-		Env:          e.buildKongEnv(nil),
+		Env:          e.buildKongEnv(),
 		WorkingDir:   "/custom-plugin",
 		Tty:          true,
 		OpenStdin:    true,
@@ -558,16 +603,13 @@ func (e *Environment) TailFile(ctx context.Context, projectPath, filePath string
 
 	containerName := fmt.Sprintf("%s-tail", e.ns.Base)
 	e.removeContainer(ctx, containerName) //nolint:errcheck
-	if err := e.ensureAssetsVolume(ctx); err != nil {
-		return "", err
-	}
 	kongImage := e.kongImage()
 	resp, err := e.cli.ContainerCreate(ctx, &container.Config{
 		Image: kongImage,
 		Cmd:   []string{"bash", "-c", script, "koda-tail", filePath},
-		Env:   e.buildKongEnv(nil),
+		Env:   e.buildKongEnv(),
 	}, &container.HostConfig{
-		Mounts:      e.kongMounts(projectPath, true),
+		Mounts:      e.tailMounts(),
 		NetworkMode: container.NetworkMode(e.ns.NetworkName()),
 	}, nil, nil, containerName)
 	if err != nil {
@@ -650,6 +692,16 @@ func (e *Environment) TailFile(ctx context.Context, projectPath, filePath string
 		}
 		return stdoutBuf.String(), nil
 	}
+}
+
+func (e *Environment) tailMounts() []mount.Mount {
+	mounts := []mount.Mount{{
+		Type:   mount.TypeVolume,
+		Source: e.runtimeVolumeName(),
+		Target: defaultKongPrefix,
+	}}
+	mounts = append(mounts, e.pluginTailMounts()...)
+	return mounts
 }
 
 // FetchLogs returns the last n lines of logs from a container.
@@ -909,6 +961,10 @@ func expandCustomServiceValue(projectPath string, vars map[string]string, value 
 }
 
 func (e *Environment) runMigrations(ctx context.Context) error {
+	if err := e.ensureAssetsVolume(ctx); err != nil {
+		return fmt.Errorf("preparing test assets for migrations: %w", err)
+	}
+
 	cmd := e.kv.Migrations.BootstrapCmd
 	if len(cmd) == 0 {
 		cmd = []string{"kong", "migrations", "bootstrap"}
@@ -919,17 +975,14 @@ func (e *Environment) runMigrations(ctx context.Context) error {
 	resp, err := e.cli.ContainerCreate(ctx, &container.Config{
 		Image: kongImage,
 		Cmd:   cmd,
-		Env:   e.buildKongEnv(nil),
+		Env:   e.buildKongEnv(),
 		// No User: run as kong to write Kong-owned dirs
 	}, &container.HostConfig{
 		NetworkMode: container.NetworkMode(e.ns.NetworkName()),
-		// Mount the servroot volume so Kong has a writable /kong/servroot
-		// regardless of how /kong is owned in the image layer.
-		Mounts: []mount.Mount{{
-			Type:   mount.TypeVolume,
-			Source: e.runtimeVolumeName(),
-			Target: defaultKongPrefix,
-		}},
+		// Mount the runtime prefix plus the /kong assets tree. Some Kong
+		// versions read fixtures from /kong/spec during bootstrap (for example
+		// enterprise 3.9.1.2 expects kong_spec.crt there).
+		Mounts: e.migrationMounts(),
 	}, nil, nil, name)
 	if err != nil {
 		return err
@@ -957,6 +1010,39 @@ func (e *Environment) runMigrations(ctx context.Context) error {
 	return nil
 }
 
+func (e *Environment) migrationMounts() []mount.Mount {
+	mounts := []mount.Mount{{
+		Type:   mount.TypeVolume,
+		Source: e.runtimeVolumeName(),
+		Target: defaultKongPrefix,
+	}}
+
+	if e.assetsDir != "" {
+		mounts = append(mounts, mount.Mount{
+			Type:     mount.TypeVolume,
+			Source:   e.assetsVolumeName(),
+			Target:   "/kong",
+			ReadOnly: true,
+		})
+	}
+
+	mounts = append(mounts, e.pluginRuntimeMounts()...)
+
+	resolvedCACert, err := e.resolveCustomCACert()
+	if err != nil {
+		log.Warnf("Skipping custom CA certificate mount for migrations: %v", err)
+	} else if resolvedCACert != nil {
+		mounts = append(mounts, mount.Mount{
+			Type:     mount.TypeBind,
+			Source:   resolvedCACert.HostPath,
+			Target:   cacert.RuntimeMountPath,
+			ReadOnly: true,
+		})
+	}
+
+	return mounts
+}
+
 func (e *Environment) runtimeVolumeName() string {
 	return e.ns.VolumeName("servroot")
 }
@@ -979,8 +1065,12 @@ func (e *Environment) prepareRuntimeVolume(ctx context.Context) error {
 	return e.runRuntimeHelper(ctx, "runtime-init", []string{
 		"bash",
 		"-c",
-		`mkdir -p /kong/servroot/logs /kong/servroot/pids /kong/servroot/sockets && chown -R kong:kong /kong/servroot`,
+		runtimeInitScript(),
 	})
+}
+
+func runtimeInitScript() string {
+	return `mkdir -p /kong/servroot/logs /kong/servroot/pids /kong/servroot/sockets && touch ` + defaultErrorLogPath + ` && chown -R kong:kong /kong/servroot`
 }
 
 func (e *Environment) removeRuntimeVolume(ctx context.Context) error {
@@ -1044,19 +1134,20 @@ func (e *Environment) resolveCustomCACert() (*cacert.Resolved, error) {
 
 func (e *Environment) runRuntimeHelper(ctx context.Context, name string, cmd []string) error {
 	containerName := e.ns.ContainerName(name)
-	e.removeContainer(ctx, containerName) //nolint:errcheck
 	kongImage := e.kongImage()
-	resp, err := e.cli.ContainerCreate(ctx, &container.Config{
+	config := &container.Config{
 		Image: kongImage,
 		User:  "root",
 		Cmd:   cmd,
-	}, &container.HostConfig{
+	}
+	hostConfig := &container.HostConfig{
 		Mounts: []mount.Mount{{
 			Type:   mount.TypeVolume,
 			Source: e.runtimeVolumeName(),
 			Target: defaultKongPrefix,
 		}},
-	}, nil, nil, containerName)
+	}
+	resp, err := e.createRuntimeContainer(ctx, containerName, config, hostConfig)
 	if err != nil {
 		return err
 	}
@@ -1078,6 +1169,39 @@ func (e *Environment) runRuntimeHelper(ctx context.Context, name string, cmd []s
 		}
 	}
 	return nil
+}
+
+// createRuntimeContainer removes any container occupying name and creates a
+// fresh one. Docker frees a removed container's name asynchronously, so a
+// create issued right after a force-remove (e.g. a previous helper's deferred
+// cleanup) can still fail with a name conflict; retry until the name is free
+// or the context is done.
+func (e *Environment) createRuntimeContainer(ctx context.Context, name string, config *container.Config, hostConfig *container.HostConfig) (container.CreateResponse, error) {
+	const maxAttempts = 25
+	var lastErr error
+	for range maxAttempts {
+		e.removeContainer(ctx, name) //nolint:errcheck
+		resp, err := e.cli.ContainerCreate(ctx, config, hostConfig, nil, nil, name)
+		if err == nil {
+			return resp, nil
+		}
+		if !isContainerNameConflict(err) {
+			return container.CreateResponse{}, err
+		}
+		lastErr = err
+		select {
+		case <-ctx.Done():
+			return container.CreateResponse{}, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	return container.CreateResponse{}, lastErr
+}
+
+// isContainerNameConflict reports whether err is Docker's "name already in use"
+// conflict, raised when a container name has not yet been released.
+func isContainerNameConflict(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "is already in use")
 }
 
 func (e *Environment) kongMounts(projectPath string, pluginReadOnly bool) []mount.Mount {
@@ -1112,6 +1236,9 @@ func (e *Environment) kongMounts(projectPath string, pluginReadOnly bool) []moun
 		log.Debugf("Skipping /kong mount: assets directory not materialized yet")
 	}
 
+	// Mount prepared plugin-server runtime artifacts and persistent logs.
+	mounts = append(mounts, e.pluginRuntimeMounts()...)
+
 	// Mount custom CA certificate if provided.
 	resolvedCACert, err := e.resolveCustomCACert()
 	if err != nil {
@@ -1130,8 +1257,8 @@ func (e *Environment) kongMounts(projectPath string, pluginReadOnly bool) []moun
 }
 
 // buildKongEnv assembles all KONG_* env vars.
-// Priority: version defaults < user config < required DB config < sidecarEnv
-func (e *Environment) buildKongEnv(sidecarEnv map[string]string) []string {
+// Priority: version defaults < user config < plugin-server env < required DB config
+func (e *Environment) buildKongEnv() []string {
 	env := map[string]string{}
 
 	// Version-level defaults
@@ -1144,8 +1271,9 @@ func (e *Environment) buildKongEnv(sidecarEnv map[string]string) []string {
 		env[k] = v
 	}
 
-	// Sidecar env (Go/Python/JS plugin servers)
-	for k, v := range sidecarEnv {
+	// Plugin-server env: point Kong at the prepared plugin server runtimes so it
+	// launches them as embedded plugin servers.
+	for k, v := range pluginserver.EnvFromSpecs(e.pluginServerSpecs()) {
 		env[k] = v
 	}
 

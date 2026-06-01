@@ -139,19 +139,37 @@ func TestBuildContextIncludesCustomCACert(t *testing.T) {
 	}
 }
 
-func TestBuildContextIncludesEmptyCustomCACertPlaceholder(t *testing.T) {
+func TestBuildContextOmitsCustomCACertWhenUnconfigured(t *testing.T) {
 	ctx, err := buildContext([]byte("FROM kong\n"), nil)
 	if err != nil {
 		t.Fatalf("buildContext: %v", err)
 	}
 
 	entries := readTarEntries(t, ctx)
+	if _, ok := entries[cacert.BuildContextPath]; ok {
+		t.Fatalf("expected no %s entry in build context when no CA is configured", cacert.BuildContextPath)
+	}
+	if string(entries["Dockerfile"]) != "FROM kong\n" {
+		t.Fatalf("Dockerfile content mismatch: %q", string(entries["Dockerfile"]))
+	}
+}
+
+func TestBuildContextAddsPlaceholderForDockerfileReferencingCert(t *testing.T) {
+	// A Dockerfile exported by an older koda still carries the COPY line even
+	// without a configured cert; the context must supply an empty placeholder
+	// so the COPY does not fail.
+	df := []byte("FROM kong\nCOPY " + cacert.BuildContextPath + " /tmp/" + cacert.FileName + "\n")
+	ctx, err := buildContext(df, nil)
+	if err != nil {
+		t.Fatalf("buildContext: %v", err)
+	}
+	entries := readTarEntries(t, ctx)
 	content, ok := entries[cacert.BuildContextPath]
 	if !ok {
-		t.Fatalf("expected %s entry in build context", cacert.BuildContextPath)
+		t.Fatalf("expected %s placeholder when Dockerfile references it", cacert.BuildContextPath)
 	}
 	if len(content) != 0 {
-		t.Fatalf("expected empty custom CA placeholder, got %q", string(content))
+		t.Fatalf("expected empty placeholder, got %q", string(content))
 	}
 }
 
@@ -194,6 +212,40 @@ func TestEnsureCustomCACertDockerfileRestoresBaseImageUserWhenUnset(t *testing.T
 	}
 	if !strings.Contains(output, "USER kong\nRUN whoami") {
 		t.Fatalf("expected injected snippet to restore the base image user before the original RUN\n%s", output)
+	}
+}
+
+func TestStripCustomCACertDockerfileSnippetRemovesLegacyBlock(t *testing.T) {
+	input := []byte(strings.Join([]string{
+		"FROM kong",
+		"USER root",
+		fmt.Sprintf("ARG %s=%s", cacert.BuildArgEnabled, cacert.DisabledBuildArgValue),
+		fmt.Sprintf("COPY %s %s", cacert.BuildContextPath, cacert.BuildStagePath),
+		"RUN set -eux \\",
+		fmt.Sprintf("    && if [ \"${%s}\" = \"%s\" ]; then \\", cacert.BuildArgEnabled, cacert.EnabledBuildArgValue),
+		"           install_dir=/usr/local/share/ca-certificates; \\",
+		"       fi",
+		"ARG KONG_LIBRARY_PREFIX=/usr/local/kong",
+		"",
+	}, "\n"))
+
+	output := string(stripCustomCACertDockerfileSnippet(input))
+	if strings.Contains(output, cacert.BuildArgEnabled) {
+		t.Fatalf("expected %s snippet to be removed, got:\n%s", cacert.BuildArgEnabled, output)
+	}
+	if strings.Contains(output, "COPY "+cacert.BuildContextPath) {
+		t.Fatalf("expected COPY %s to be removed, got:\n%s", cacert.BuildContextPath, output)
+	}
+	if !strings.Contains(output, "ARG KONG_LIBRARY_PREFIX=/usr/local/kong") {
+		t.Fatalf("expected non-CA Dockerfile content to be preserved, got:\n%s", output)
+	}
+}
+
+func TestStripCustomCACertDockerfileSnippetLeavesUnrelatedArg(t *testing.T) {
+	input := []byte("FROM kong\nARG FOO=bar\nCOPY something /tmp/something\n")
+	output := string(stripCustomCACertDockerfileSnippet(input))
+	if output != string(input) {
+		t.Fatalf("expected unrelated Dockerfile content to remain unchanged\nwant:\n%s\ngot:\n%s", string(input), output)
 	}
 }
 

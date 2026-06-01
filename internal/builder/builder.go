@@ -242,8 +242,9 @@ func ExportDockerfile(destPath, baseImage, templatePath string) error {
 			return fmt.Errorf("reading template Dockerfile %s: %w", templatePath, err)
 		}
 	}
-	contentBytes = ensureCustomCACertDockerfile(contentBytes, "")
-
+	// Export a clean template: the custom CA certificate steps are woven in by
+	// buildImage at build time only when a CA is configured, so the exported
+	// Dockerfile stays portable (buildable by a plain docker build).
 	content := strings.ReplaceAll(
 		string(contentBytes),
 		"ARG KONG_BASE_IMAGE\n",
@@ -267,15 +268,25 @@ func buildImage(ctx context.Context, cli *dockerclient.Client, baseImage, testIm
 		dockerfileBytes = dockerfile
 		log.Debugf("Using embedded Dockerfile.test")
 	}
-	baseUser := ""
-	if !bytes.Contains(dockerfileBytes, []byte(cacert.BuildArgEnabled)) {
-		var err error
-		baseUser, err = imageDefaultUser(ctx, cli, baseImage)
-		if err != nil {
-			return fmt.Errorf("inspecting base image %s: %w", baseImage, err)
+	// Only weave in the custom CA certificate steps when a CA is configured.
+	// Without one the Dockerfile (and build context) stays free of any
+	// koda-custom-ca.crt reference, keeping it buildable by a plain docker build.
+	if customCACert != nil {
+		baseUser := ""
+		if !bytes.Contains(dockerfileBytes, []byte(cacert.BuildArgEnabled)) {
+			var err error
+			baseUser, err = imageDefaultUser(ctx, cli, baseImage)
+			if err != nil {
+				return fmt.Errorf("inspecting base image %s: %w", baseImage, err)
+			}
 		}
+		dockerfileBytes = ensureCustomCACertDockerfile(dockerfileBytes, baseUser)
+	} else {
+		// Old exported Dockerfiles may still carry an unconditional
+		// COPY koda-custom-ca.crt step. Drop that legacy snippet when no custom
+		// CA is configured so builds never depend on a missing cert file.
+		dockerfileBytes = stripCustomCACertDockerfileSnippet(dockerfileBytes)
 	}
-	dockerfileBytes = ensureCustomCACertDockerfile(dockerfileBytes, baseUser)
 
 	buildCtx, err := buildContext(dockerfileBytes, customCACert)
 	if err != nil {
@@ -322,20 +333,26 @@ func buildContext(df []byte, customCACert *cacert.Resolved) (io.Reader, error) {
 		return nil, err
 	}
 
-	certContent := []byte(nil)
-	if customCACert != nil {
-		certContent = customCACert.Content
-	}
-	if err := tw.WriteHeader(&tar.Header{
-		Name: cacert.BuildContextPath,
-		Size: int64(len(certContent)),
-		Mode: 0644,
-	}); err != nil {
-		return nil, err
-	}
-	if len(certContent) > 0 {
-		if _, err := tw.Write(certContent); err != nil {
+	// Include the cert file when a CA is configured, or when the Dockerfile
+	// itself references it (e.g. a Dockerfile exported by an older koda that
+	// still carries the COPY line) — otherwise that COPY would fail. With no
+	// configured cert the file is an empty placeholder gated by the build ARG.
+	if customCACert != nil || bytes.Contains(df, []byte(cacert.BuildContextPath)) {
+		var certContent []byte
+		if customCACert != nil {
+			certContent = customCACert.Content
+		}
+		if err := tw.WriteHeader(&tar.Header{
+			Name: cacert.BuildContextPath,
+			Size: int64(len(certContent)),
+			Mode: 0644,
+		}); err != nil {
 			return nil, err
+		}
+		if len(certContent) > 0 {
+			if _, err := tw.Write(certContent); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if err := tw.Close(); err != nil {
@@ -345,17 +362,16 @@ func buildContext(df []byte, customCACert *cacert.Resolved) (io.Reader, error) {
 }
 
 func imageBuildArgs(baseImage string, customCACert *cacert.Resolved) map[string]*string {
-	enabled := cacert.DisabledBuildArgValue
-	sha := ""
+	args := map[string]*string{"KONG_BASE_IMAGE": &baseImage}
+	// The CA build args are only meaningful when the CA steps are injected;
+	// without a configured cert the Dockerfile declares no such ARG.
 	if customCACert != nil {
-		enabled = cacert.EnabledBuildArgValue
-		sha = customCACert.SHA256
+		enabled := cacert.EnabledBuildArgValue
+		sha := customCACert.SHA256
+		args[cacert.BuildArgEnabled] = &enabled
+		args[cacert.BuildArgSHA256] = &sha
 	}
-	return map[string]*string{
-		"KONG_BASE_IMAGE":      &baseImage,
-		cacert.BuildArgEnabled: &enabled,
-		cacert.BuildArgSHA256:  &sha,
-	}
+	return args
 }
 
 func imageBuildLabels(customCACert *cacert.Resolved) map[string]string {
@@ -547,6 +563,55 @@ func customCACertDockerfileSnippet() []byte {
 		"       fi",
 	}
 	return []byte(strings.Join(lines, "\n") + "\n")
+}
+
+func stripCustomCACertDockerfileSnippet(df []byte) []byte {
+	lines := strings.SplitAfter(string(df), "\n")
+	if len(lines) == 0 {
+		return df
+	}
+
+	trimmedPrefix := "ARG " + cacert.BuildArgEnabled + "="
+	copyPrefix := "COPY " + cacert.BuildContextPath + " "
+	out := make([]string, 0, len(lines))
+
+	for i := 0; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if !strings.HasPrefix(trimmed, trimmedPrefix) {
+			out = append(out, lines[i])
+			continue
+		}
+		if i+2 >= len(lines) {
+			out = append(out, lines[i])
+			continue
+		}
+		if !strings.HasPrefix(strings.TrimSpace(lines[i+1]), copyPrefix) {
+			out = append(out, lines[i])
+			continue
+		}
+		runLine := strings.TrimSpace(lines[i+2])
+		if !strings.HasPrefix(runLine, "RUN set -eux") {
+			out = append(out, lines[i])
+			continue
+		}
+
+		end := -1
+		for j := i + 2; j < len(lines); j++ {
+			if strings.TrimSpace(lines[j]) == "fi" {
+				end = j
+				break
+			}
+		}
+		if end < 0 {
+			out = append(out, lines[i])
+			continue
+		}
+
+		// Skip the whole legacy CA snippet block.
+		i = end
+	}
+
+	return []byte(strings.Join(out, ""))
 }
 
 // streamBuildOutput parses Docker's JSON build stream, returning the first

@@ -202,7 +202,7 @@ func setup() (*env, error) {
 		log.Debugf("Versions dir from koda.yaml: %s", versionsDir)
 	}
 	if versionsDir == "" {
-		versionsDir, err = findVersionsDir(projectPath)
+		versionsDir, err = findVersionsDir(versionsDiscoveryRoot(projectPath, loadMeta))
 		if err != nil {
 			log.Debug("Versions dir not found on disk, using embedded versions registry")
 			versionsDir = ""
@@ -258,6 +258,13 @@ func loadConfigWithFallback(projectPath, cwd string, allowCurrentDirFallback boo
 	}
 
 	return cfg, meta, nil
+}
+
+func versionsDiscoveryRoot(projectPath string, meta config.LoadMetadata) string {
+	if meta.ConfigFileFound && meta.ConfigFilePath != "" {
+		return filepath.Dir(meta.ConfigFilePath)
+	}
+	return projectPath
 }
 
 func normalizeGatewayConfig(cfg *config.ProjectConfig, meta config.LoadMetadata, registry *versions.Registry, cli *dockerclient.Client) error {
@@ -663,6 +670,16 @@ func newShellCmd() *cobra.Command {
 
 const defaultTailFile = "/kong/servroot/logs/error.log"
 
+func tailCommandOutput(content, filePath string, follow bool) string {
+	if follow {
+		return ""
+	}
+	if content != "" {
+		return content
+	}
+	return fmt.Sprintf("No content yet from %s (matched file exists but is empty)\n", filePath)
+}
+
 func newTailCmd() *cobra.Command {
 	var lines int
 	var follow bool
@@ -712,7 +729,7 @@ func newTailCmd() *cobra.Command {
 			}
 
 			if !follow {
-				fmt.Print(content)
+				fmt.Fprint(cmd.OutOrStdout(), tailCommandOutput(content, filePath, follow))
 			}
 			return nil
 		},

@@ -112,7 +112,7 @@ func TestBuildKongEnvMirrorsLicenseIntoKongTestEnv(t *testing.T) {
 	}
 
 	got := map[string]string{}
-	for _, entry := range env.buildKongEnv(nil) {
+	for _, entry := range env.buildKongEnv() {
 		key, value, ok := strings.Cut(entry, "=")
 		if !ok {
 			continue

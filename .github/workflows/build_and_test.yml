@@ -18,6 +18,9 @@ jobs:
   unit:
     uses: ./.github/workflows/build_and_test__unit.yml
 
+  integration:
+    uses: ./.github/workflows/build_and_test__integration.yml
+
   cli-commands:
     uses: ./.github/workflows/build_and_test__cli_commands.yml
 
