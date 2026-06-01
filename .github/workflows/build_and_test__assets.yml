@@ -1,0 +1,103 @@
+name: build_and_test / assets
+
+# Covers spec-asset source resolution: the --assets shortcut (pongo@ref),
+# default auto-detection, local:live checkouts, the retired/rejected sources,
+# and the cache entries each source produces.
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  assets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up koda
+        uses: ./.github/actions/setup-koda
+
+      - name: Reject retired source name 'dir'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ./bin/koda up -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0 \
+              --assets dir --assets-path "$PWD/fixtures/cli-smoke-plugin" 2>/tmp/assets-legacy.txt; then
+            echo "expected non-zero exit for retired source 'dir'" >&2
+            exit 1
+          fi
+          grep -q 'invalid assets source' /tmp/assets-legacy.txt
+
+      - name: Reject kong-ee remote (ref only, no path)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if KONG_LICENSE_DATA="$(cat "$PWD/license.json")" \
+             ./bin/koda up -C "$PWD/fixtures/cli-smoke-plugin" --edition enterprise --kong-version 3.9.1.0 \
+              --assets local@release/3.9.1.x 2>/tmp/assets-eeremote.txt; then
+            echo "expected non-zero exit when kong-ee remote is attempted without a local checkout" >&2
+            exit 1
+          fi
+          grep -q 'local checkout' /tmp/assets-eeremote.txt
+
+      - name: "Smoke up (with --assets shortcut: pongo@master)"
+        run: ./bin/koda up -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0 --assets pongo@master
+
+      - name: Cache list shows pongo entry for the 3.9.0 assets release
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected_assets_version="$(awk -F'"' '/^assets_version:/ {print $2}' versions/3.9.0.yaml)"
+          expected_assets_version="${expected_assets_version:-3.9.0}"
+          ./bin/koda cache list | tee /tmp/cache-list-post.txt
+          grep -q "$expected_assets_version" /tmp/cache-list-post.txt
+          grep -q 'pongo' /tmp/cache-list-post.txt
+
+      - name: Smoke down (pongo@master run)
+        if: always()
+        run: ./bin/koda down -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0
+
+      - name: Smoke up with no assets flags (default auto-detection picks pongo)
+        run: ./bin/koda up -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0
+
+      - name: Default auto-detection populated a pongo cache entry
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./bin/koda cache list | tee /tmp/cache-list-default.txt
+          grep -q 'pongo' /tmp/cache-list-default.txt
+
+      - name: Smoke down (default-source run)
+        if: always()
+        run: ./bin/koda down -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0
+
+      - name: Stage a Kong-shaped worktree for local:live smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          live_root="$(mktemp -d)"
+          mkdir -p "$live_root/spec" "$live_root/bin"
+          printf '#!/bin/sh\nexit 0\n' > "$live_root/bin/busted"
+          chmod +x "$live_root/bin/busted"
+          printf 'all:\n\t@true\n' > "$live_root/Makefile"
+          printf 'return {}\n' > "$live_root/spec/helpers.lua"
+          echo "KODA_LIVE_ROOT=$live_root" >> "$GITHUB_ENV"
+
+      - name: Smoke up with --assets local --assets-path (live mode)
+        run: ./bin/koda up -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0 --assets local --assets-path "$KODA_LIVE_ROOT"
+
+      - name: Cache list shows a local entry after live materialize
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./bin/koda cache list | tee /tmp/cache-list-live.txt
+          grep -q 'local' /tmp/cache-list-live.txt
+
+      - name: Smoke down (live-mode run)
+        if: always()
+        run: ./bin/koda down -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0

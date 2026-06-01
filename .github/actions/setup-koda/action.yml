@@ -1,0 +1,15 @@
+name: Set up koda
+description: Set up Go (with module cache) and build the koda binary to ./bin/koda.
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: go.mod
+        cache: true
+
+    - name: Build koda
+      shell: bash
+      run: go build -o ./bin/koda ./cmd/koda

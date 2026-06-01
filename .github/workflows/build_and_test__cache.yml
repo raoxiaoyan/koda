@@ -1,0 +1,83 @@
+name: build_and_test / cache
+
+# Exercises the `koda cache` subcommand surface: list, path, clear (with
+# --kong-version / --source filters and the invalid-source error path) and
+# orphans. Uses a default-detection `up` to populate entries.
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cache:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up koda
+        uses: ./.github/actions/setup-koda
+
+      - name: Cache list is empty before any cache-using command
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./bin/koda cache list | tee /tmp/cache-list-pre.txt
+          grep -q '(empty)' /tmp/cache-list-pre.txt
+
+      - name: Cache path before build
+        run: |
+          set -euo pipefail
+          path="$(./bin/koda cache path)"
+          test -n "$path"
+          echo "Cache root: $path"
+
+      - name: Populate cache via a default-detection up
+        run: ./bin/koda up -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0
+
+      - name: Cache list shows an entry after up
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./bin/koda cache list | tee /tmp/cache-list-post.txt
+          grep -q 'pongo' /tmp/cache-list-post.txt
+
+      - name: Down after populating cache
+        if: always()
+        run: ./bin/koda down -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0
+
+      - name: Cache clear with --kong-version filter (no-op for unseen version)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./bin/koda cache clear --yes --kong-version 9.9.9 | tee /tmp/cache-clear-filter.txt
+          grep -q 'No matching cache entries' /tmp/cache-clear-filter.txt
+
+      - name: Cache clear rejects invalid --source
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ./bin/koda cache clear --yes --source bogus 2>/tmp/cache-clear-bad.txt; then
+            echo "expected non-zero exit for invalid --source" >&2
+            exit 1
+          fi
+          grep -q 'invalid --source' /tmp/cache-clear-bad.txt
+
+      - name: Cache clear --yes wipes all entries
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./bin/koda cache clear --yes | tee /tmp/cache-clear-all.txt
+          ./bin/koda cache list | tee /tmp/cache-list-final.txt
+          grep -q '(empty)' /tmp/cache-list-final.txt
+
+      - name: Cache orphans reports nothing on a fresh build
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./bin/koda cache orphans | tee /tmp/orphans.txt
+          grep -q 'No legacy koda resources found' /tmp/orphans.txt

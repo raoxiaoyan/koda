@@ -1,0 +1,75 @@
+name: build_and_test / cli-commands
+
+# One happy-path smoke per top-level command: version, completion, init,
+# doctor, build, up, tail, run, test run, down. Source-resolution and cache
+# subcommand behaviour live in their own categories.
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cli-commands:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up koda
+        uses: ./.github/actions/setup-koda
+
+      - name: Print version
+        run: ./bin/koda version
+
+      - name: Generate shell completion
+        run: ./bin/koda completion bash >/dev/null
+
+      - name: Verify init scaffolding
+        shell: bash
+        run: |
+          set -euo pipefail
+          tmpdir="$(mktemp -d)"
+          ./bin/koda init -C "$tmpdir"
+          test -f "$tmpdir/koda.yaml"
+          test -d "$tmpdir/spec"
+
+      - name: Smoke doctor
+        run: ./bin/koda doctor -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0
+
+      - name: Smoke build
+        run: ./bin/koda build -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0
+
+      - name: Verify built image uses the koda-<buildSpec>-<edition>:<kongVersion> scheme
+        shell: bash
+        run: |
+          set -euo pipefail
+          tags="$(docker image ls --format '{{.Repository}}:{{.Tag}}')"
+          echo "$tags"
+          echo "$tags" | grep -E '^koda-[A-Za-z0-9._-]+-ce:3\.9\.0$'
+
+      - name: Smoke up
+        run: ./bin/koda up -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0
+
+      - name: Smoke tail
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./bin/koda tail -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0 --file /etc/os-release -n 20 | grep '^NAME='
+
+      - name: Smoke run
+        run: ./bin/koda run -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0 --auto-up=false -- --output=gtest spec/01-smoke_spec.lua
+
+      - name: Smoke down
+        if: always()
+        run: ./bin/koda down -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0
+
+      - name: Smoke test run
+        run: ./bin/koda test run -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0 -- --output=gtest spec/01-smoke_spec.lua
+
+      - name: Smoke down (test run)
+        if: always()
+        run: ./bin/koda down -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0

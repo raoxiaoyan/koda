@@ -1,0 +1,32 @@
+name: build_and_test / pluginserver
+
+# Plugin Server (sidecar) smoke for Go/Python/JS plugins.
+#
+# TODO(Phase 3): the sidecar manager (internal/sidecar/manager.go) is not yet
+# wired into `koda up`. Once it lands, drop the `if: false` guard and replace
+# the placeholder below with a real build/up/run against a pluginserver
+# fixture, asserting the KONG_PLUGINSERVER_<name>_SOCKET env wiring and a
+# successful request through the embedded plugin.
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pluginserver:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Guarded off until the sidecar feature is implemented (Phase 3).
+    if: false
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up koda
+        uses: ./.github/actions/setup-koda
+
+      - name: Placeholder
+        run: echo "pluginserver smoke not implemented yet (Phase 3)"
