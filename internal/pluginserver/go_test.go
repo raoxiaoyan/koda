@@ -56,6 +56,8 @@ func TestGoImageFromGoMod(t *testing.T) {
 		{"minor", "module x\n\ngo 1.21\n", "golang:1.21"},
 		{"patch", "module x\n\ngo 1.22.3\n", "golang:1.22"},
 		{"leading_ws", "module x\n\n  go 1.20  \n", "golang:1.20"},
+		{"toolchain_only", "module x\n\ntoolchain go1.22.3\n", DefaultGoImage},
+		{"go_and_toolchain", "module x\n\ngo 1.21\ntoolchain go1.22.3\n", "golang:1.21"},
 		{"no_directive", "module x\n", DefaultGoImage},
 	}
 	for _, tc := range cases {

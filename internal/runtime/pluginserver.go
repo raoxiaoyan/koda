@@ -82,32 +82,6 @@ func (e *Environment) targetGoArch() string {
 	return "amd64"
 }
 
-// pluginServerMounts returns the volume mount that exposes the built Go plugin
-// binaries inside a Kong container (read-only). Empty when there are no Go
-// plugins.
-func (e *Environment) pluginServerMounts() []mount.Mount {
-	if len(e.goPlugins()) == 0 {
-		return nil
-	}
-	return []mount.Mount{{
-		Type:     mount.TypeVolume,
-		Source:   e.pluginServerVolumeName(),
-		Target:   pluginserverpkg.BinDir,
-		ReadOnly: true,
-	}}
-}
-
-func (e *Environment) pluginLogMounts() []mount.Mount {
-	if len(e.goPlugins()) == 0 {
-		return nil
-	}
-	return []mount.Mount{{
-		Type:   mount.TypeVolume,
-		Source: e.pluginLogVolumeName(),
-		Target: pluginserverpkg.LogDir,
-	}}
-}
-
 // ensurePluginServers builds each declared Go plugin into a Docker volume that
 // Kong containers mount read-only. It is idempotent: a descriptor label lets
 // repeat invocations skip the rebuild when the sources are unchanged.
@@ -361,18 +335,33 @@ func (e *Environment) runGoBuild(ctx context.Context, p config.PluginConfig, src
 	return nil
 }
 
+const (
+	containerLogMaxRead = 8 * 1024 * 1024 // 8 MB hard read cap to prevent OOM
+	containerLogTail    = 64 * 1024       // keep last 64 KB for display
+)
+
 // containerLogs returns the combined stdout+stderr of a container as plain
-// text, used to surface build failures.
+// text, used to surface build failures. At most containerLogMaxRead bytes are
+// read; if the output exceeds containerLogTail bytes the oldest data is
+// discarded and a truncation notice is prepended.
 func (e *Environment) containerLogs(ctx context.Context, id string) string {
 	rc, err := e.cli.ContainerLogs(ctx, id, container.LogsOptions{ShowStdout: true, ShowStderr: true})
 	if err != nil {
 		return fmt.Sprintf("(could not read build logs: %v)", err)
 	}
 	defer rc.Close()
-	data, _ := io.ReadAll(rc)
 	// Docker multiplexes logs with an 8-byte stream header per frame; strip the
 	// non-printable bytes for a readable message.
-	return sanitizeDockerLog(data)
+	data, _ := io.ReadAll(io.LimitReader(rc, containerLogMaxRead))
+	truncated := len(data) > containerLogTail
+	if truncated {
+		data = data[len(data)-containerLogTail:]
+	}
+	out := sanitizeDockerLog(data)
+	if truncated {
+		return "… build output truncated, showing last 64 KB …\n" + out
+	}
+	return out
 }
 
 func sanitizeDockerLog(data []byte) string {

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	dockertypes "github.com/docker/docker/api/types"
@@ -54,6 +55,9 @@ type Environment struct {
 	// revisionLabelFn reads org.opencontainers.image.revision from an image.
 	// Defaults to imageRevisionLabel; overridable in tests to avoid Docker calls.
 	revisionLabelFn func(ctx context.Context, cli *dockerclient.Client, ref string) (string, error)
+
+	pluginRegistryOnce sync.Once
+	pluginRegistry     pluginserver.Registry
 }
 
 const defaultKongPrefix = "/kong/servroot"

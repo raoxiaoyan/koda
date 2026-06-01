@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/kong/koda/internal/config"
-	"github.com/kong/koda/internal/pluginserver"
 )
 
 func goEnv(plugins []config.PluginConfig, project string) *Environment {
@@ -66,37 +65,6 @@ func TestTargetGoArch(t *testing.T) {
 	}
 	if got := e2.targetGoArch(); got != want {
 		t.Errorf("default arch = %q, want %q", got, want)
-	}
-}
-
-func TestPluginServerMounts(t *testing.T) {
-	// No Go plugins → no mount.
-	if m := goEnv([]config.PluginConfig{{Name: "l", Type: "lua"}}, "/p").pluginServerMounts(); m != nil {
-		t.Fatalf("expected no mounts, got %v", m)
-	}
-
-	e := goEnv([]config.PluginConfig{{Name: "g", Type: "go"}}, "/p")
-	m := e.pluginServerMounts()
-	if len(m) != 1 {
-		t.Fatalf("expected 1 mount, got %d", len(m))
-	}
-	if m[0].Target != pluginserver.BinDir || !m[0].ReadOnly || m[0].Source != e.pluginServerVolumeName() {
-		t.Fatalf("unexpected mount: %+v", m[0])
-	}
-}
-
-func TestPluginLogMounts(t *testing.T) {
-	if m := goEnv([]config.PluginConfig{{Name: "l", Type: "lua"}}, "/p").pluginLogMounts(); m != nil {
-		t.Fatalf("expected no mounts, got %v", m)
-	}
-
-	e := goEnv([]config.PluginConfig{{Name: "g", Type: "go"}}, "/p")
-	m := e.pluginLogMounts()
-	if len(m) != 1 {
-		t.Fatalf("expected 1 mount, got %d", len(m))
-	}
-	if m[0].Target != pluginserver.LogDir || m[0].Source != e.pluginLogVolumeName() {
-		t.Fatalf("unexpected mount: %+v", m[0])
 	}
 }
 

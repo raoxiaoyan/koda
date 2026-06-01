@@ -261,7 +261,7 @@ func loadConfigWithFallback(projectPath, cwd string, allowCurrentDirFallback boo
 }
 
 func versionsDiscoveryRoot(projectPath string, meta config.LoadMetadata) string {
-	if meta.ConfigFileFound && strings.TrimSpace(meta.ConfigFilePath) != "" {
+	if meta.ConfigFileFound && meta.ConfigFilePath != "" {
 		return filepath.Dir(meta.ConfigFilePath)
 	}
 	return projectPath

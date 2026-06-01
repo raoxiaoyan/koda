@@ -318,16 +318,16 @@ func injectGoPluginStdoutLog(t *testing.T, filePath, marker, sleepExpr string) {
 	}
 
 	updated := string(content)
-	imports := "import (\n\t\"log\"\n"
+	imports := "\t\"log\"\n"
 	logStmt := "log.Println(\"" + marker + "\")"
 	if sleepExpr != "" {
 		imports += "\t\"time\"\n"
 		logStmt += "\n\ttime.Sleep(" + sleepExpr + ")"
 	}
-	imports += "\n\t\"github.com/Kong/go-pdk\""
+	const pdkImport = "\"github.com/Kong/go-pdk\""
 	updated = strings.Replace(updated,
-		"import (\n\t\"github.com/Kong/go-pdk\"",
-		imports,
+		pdkImport,
+		imports+pdkImport,
 		1,
 	)
 	updated = strings.Replace(updated,

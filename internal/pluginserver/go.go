@@ -17,6 +17,8 @@ import (
 // DefaultGoImage is used when a plugin's go.mod has no parseable go directive.
 const DefaultGoImage = "golang:1.22"
 
+// Match the go directive itself. This intentionally does not match a
+// toolchain directive such as "toolchain go1.22.3".
 var goDirectiveRe = regexp.MustCompile(`(?m)^\s*go\s+(\d+)\.(\d+)(?:\.\d+)?\s*$`)
 
 // VolumeInfo is the subset of volume inspection metadata the Go handler needs.
