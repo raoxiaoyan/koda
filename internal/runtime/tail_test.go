@@ -7,6 +7,7 @@ import (
 	"github.com/docker/docker/api/types/mount"
 	"github.com/kong/koda/internal/buildinfo"
 	"github.com/kong/koda/internal/config"
+	"github.com/kong/koda/internal/pluginserver"
 )
 
 func TestRuntimeInitScriptCreatesDefaultErrorLog(t *testing.T) {
@@ -46,7 +47,7 @@ func TestTailMountsIncludePluginLogVolumeForGoPlugins(t *testing.T) {
 	if len(mounts) != 2 {
 		t.Fatalf("tail mounts = %d, want 2", len(mounts))
 	}
-	if mounts[1].Type != mount.TypeVolume || mounts[1].Source != env.pluginLogVolumeName() {
+	if mounts[1].Type != mount.TypeVolume || mounts[1].Source != env.pluginLogVolumeName() || mounts[1].Target != pluginserver.LogDir {
 		t.Fatalf("unexpected plugin log mount: %+v", mounts[1])
 	}
 }

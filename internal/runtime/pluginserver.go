@@ -21,7 +21,7 @@ import (
 
 	"github.com/kong/koda/internal/config"
 	"github.com/kong/koda/internal/log"
-	"github.com/kong/koda/internal/sidecar"
+	pluginserverpkg "github.com/kong/koda/internal/pluginserver"
 )
 
 // pluginServerDescriptorLabel records a hash of the Go plugin sources + target
@@ -92,7 +92,7 @@ func (e *Environment) pluginServerMounts() []mount.Mount {
 	return []mount.Mount{{
 		Type:     mount.TypeVolume,
 		Source:   e.pluginServerVolumeName(),
-		Target:   sidecar.GoBinDir,
+		Target:   pluginserverpkg.BinDir,
 		ReadOnly: true,
 	}}
 }
@@ -104,7 +104,7 @@ func (e *Environment) pluginLogMounts() []mount.Mount {
 	return []mount.Mount{{
 		Type:   mount.TypeVolume,
 		Source: e.pluginLogVolumeName(),
-		Target: sidecar.GoLogDir,
+		Target: pluginserverpkg.LogDir,
 	}}
 }
 
@@ -112,39 +112,7 @@ func (e *Environment) pluginLogMounts() []mount.Mount {
 // Kong containers mount read-only. It is idempotent: a descriptor label lets
 // repeat invocations skip the rebuild when the sources are unchanged.
 func (e *Environment) ensurePluginServers(ctx context.Context) error {
-	external := e.cfg.ExternalPlugins()
-	if len(external) == 0 {
-		return nil
-	}
-	// Reject python/js etc. with a clear message before doing any work.
-	if err := sidecar.ValidateExternal(external); err != nil {
-		return err
-	}
-
-	plugins := e.goPlugins()
-	if len(plugins) == 0 {
-		return nil
-	}
-	if err := e.preparePluginLogVolume(ctx); err != nil {
-		return fmt.Errorf("preparing plugin log volume: %w", err)
-	}
-
-	descriptor, err := e.pluginServerDescriptor(plugins)
-	if err != nil {
-		return err
-	}
-	if existing, ok, err := e.inspectPluginServerVolume(ctx); err == nil && ok &&
-		existing.Labels[pluginServerDescriptorLabel] == descriptor {
-		log.Debugf("plugin-server volume %s already in sync (descriptor=%s)", e.pluginServerVolumeName(), descriptor)
-		return nil
-	}
-
-	log.Step("Building %d Go plugin server(s)", len(plugins))
-	return seedPluginServerVolume(ctx, descriptor,
-		e.removePluginServerVolume,
-		e.createPluginServerVolume,
-		func(ctx context.Context) error { return e.buildGoPlugins(ctx, plugins) },
-	)
+	return e.preparePluginServers(ctx)
 }
 
 // seedPluginServerVolume creates the volume already stamped with the descriptor
@@ -223,7 +191,7 @@ func (e *Environment) preparePluginLogVolume(ctx context.Context) error {
 	return e.runPluginLogHelper(ctx, "pluginlog-init", []string{
 		"bash",
 		"-c",
-		fmt.Sprintf(`mkdir -p %s && find %s -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true && chown -R kong:kong %s`, sidecar.GoLogDir, sidecar.GoLogDir, sidecar.GoLogDir),
+		fmt.Sprintf(`mkdir -p %s && find %s -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true && chown -R kong:kong %s`, pluginserverpkg.LogDir, pluginserverpkg.LogDir, pluginserverpkg.LogDir),
 	})
 }
 
@@ -239,7 +207,7 @@ func (e *Environment) runPluginLogHelper(ctx context.Context, name string, cmd [
 		Mounts: []mount.Mount{{
 			Type:   mount.TypeVolume,
 			Source: e.pluginLogVolumeName(),
-			Target: sidecar.GoLogDir,
+			Target: pluginserverpkg.LogDir,
 		}},
 	}, nil, nil, containerName)
 	if err != nil {
@@ -274,7 +242,7 @@ func (e *Environment) pluginServerDescriptor(plugins []config.PluginConfig) (str
 	fmt.Fprintf(h, "arch=%s\n", e.targetGoArch())
 	for _, p := range plugins {
 		src := e.pluginSourceDir(p)
-		image := sidecar.GoImageFromGoMod(filepath.Join(src, "go.mod"))
+		image := pluginserverpkg.GoImageFromGoMod(filepath.Join(src, "go.mod"))
 		fmt.Fprintf(h, "plugin=%s image=%s build=%s\n", p.Name, image, p.BuildCmd)
 		if err := fingerprintTree(h, src); err != nil {
 			return "", fmt.Errorf("fingerprinting plugin %q sources: %w", p.Name, err)
@@ -325,7 +293,7 @@ func (e *Environment) buildGoPlugins(ctx context.Context, plugins []config.Plugi
 		if _, err := os.Stat(src); err != nil {
 			return fmt.Errorf("plugin %q: source directory %s: %w", p.Name, src, err)
 		}
-		image := sidecar.GoImageFromGoMod(filepath.Join(src, "go.mod"))
+		image := pluginserverpkg.GoImageFromGoMod(filepath.Join(src, "go.mod"))
 		log.Step("Building Go plugin %q (%s, linux/%s)", p.Name, image, arch)
 		if err := e.pullImage(ctx, image); err != nil {
 			return fmt.Errorf("pulling build image %s: %w", image, err)
@@ -343,7 +311,7 @@ func (e *Environment) buildGoPlugins(ctx context.Context, plugins []config.Plugi
 // volume mounted at /out, and shares a koda-global cache volume at /go.
 func (e *Environment) runGoBuild(ctx context.Context, p config.PluginConfig, src, image, arch string) error {
 	outPath := "/out/" + p.Name
-	cmd := sidecar.BuildArgs(p, arch, outPath)
+	cmd := pluginserverpkg.GoBuildArgs(p, arch, outPath)
 
 	containerName := e.ns.ContainerName("go-build-" + p.Name)
 	e.removeContainer(ctx, containerName) //nolint:errcheck

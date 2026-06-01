@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	"github.com/kong/koda/internal/config"
-	"github.com/kong/koda/internal/sidecar"
+	"github.com/kong/koda/internal/pluginserver"
 )
 
 func goEnv(plugins []config.PluginConfig, project string) *Environment {
@@ -80,7 +80,7 @@ func TestPluginServerMounts(t *testing.T) {
 	if len(m) != 1 {
 		t.Fatalf("expected 1 mount, got %d", len(m))
 	}
-	if m[0].Target != sidecar.GoBinDir || !m[0].ReadOnly || m[0].Source != e.pluginServerVolumeName() {
+	if m[0].Target != pluginserver.BinDir || !m[0].ReadOnly || m[0].Source != e.pluginServerVolumeName() {
 		t.Fatalf("unexpected mount: %+v", m[0])
 	}
 }
@@ -95,7 +95,7 @@ func TestPluginLogMounts(t *testing.T) {
 	if len(m) != 1 {
 		t.Fatalf("expected 1 mount, got %d", len(m))
 	}
-	if m[0].Target != sidecar.GoLogDir || m[0].Source != e.pluginLogVolumeName() {
+	if m[0].Target != pluginserver.LogDir || m[0].Source != e.pluginLogVolumeName() {
 		t.Fatalf("unexpected mount: %+v", m[0])
 	}
 }

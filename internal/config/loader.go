@@ -337,7 +337,7 @@ func (cfg *ProjectConfig) LuaPlugins() []PluginConfig {
 	return out
 }
 
-// ExternalPlugins returns non-Lua plugins that need a sidecar.
+// ExternalPlugins returns non-Lua plugins that need an external plugin server runtime.
 func (cfg *ProjectConfig) ExternalPlugins() []PluginConfig {
 	var out []PluginConfig
 	for _, p := range cfg.Plugins {

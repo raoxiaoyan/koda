@@ -27,7 +27,7 @@ import (
 	"github.com/kong/koda/internal/cacert"
 	"github.com/kong/koda/internal/config"
 	"github.com/kong/koda/internal/log"
-	"github.com/kong/koda/internal/sidecar"
+	"github.com/kong/koda/internal/pluginserver"
 	"github.com/kong/koda/internal/versions"
 	"gopkg.in/yaml.v3"
 )
@@ -275,7 +275,7 @@ func (e *Environment) RunTests(ctx context.Context, projectPath string, bustedAr
 		"sed -i 's|^pg_password = .*|pg_password = kong|' $tmp_conf",
 		"sed -i 's|^pg_database = .*|pg_database = kong|' $tmp_conf",
 	}
-	if commands := kongConfOverrideCommands("$tmp_conf", sidecar.PluginServerConfig(e.cfg.ExternalPlugins(), defaultKongPrefix, sidecar.GoBinDir)); len(commands) > 0 {
+	if commands := kongConfOverrideCommands("$tmp_conf", pluginserver.ConfigFromSpecs(e.pluginServerSpecs())); len(commands) > 0 {
 		setupTestConfParts = append(setupTestConfParts, strings.Join(commands, " && "))
 	}
 	setupTestConfParts = append(setupTestConfParts, "export KONG_SPEC_TEST_CONF_PATH=$tmp_conf")
@@ -696,7 +696,7 @@ func (e *Environment) tailMounts() []mount.Mount {
 		Source: e.runtimeVolumeName(),
 		Target: defaultKongPrefix,
 	}}
-	mounts = append(mounts, e.pluginLogMounts()...)
+	mounts = append(mounts, e.pluginTailMounts()...)
 	return mounts
 }
 
@@ -1022,7 +1022,7 @@ func (e *Environment) migrationMounts() []mount.Mount {
 		})
 	}
 
-	mounts = append(mounts, e.pluginServerMounts()...)
+	mounts = append(mounts, e.pluginRuntimeMounts()...)
 
 	resolvedCACert, err := e.resolveCustomCACert()
 	if err != nil {
@@ -1198,9 +1198,8 @@ func (e *Environment) kongMounts(projectPath string, pluginReadOnly bool) []moun
 		log.Debugf("Skipping /kong mount: assets directory not materialized yet")
 	}
 
-	// Mount built Go plugin-server binaries (read-only) so Kong can launch them.
-	mounts = append(mounts, e.pluginServerMounts()...)
-	mounts = append(mounts, e.pluginLogMounts()...)
+	// Mount prepared plugin-server runtime artifacts and persistent logs.
+	mounts = append(mounts, e.pluginRuntimeMounts()...)
 
 	// Mount custom CA certificate if provided.
 	resolvedCACert, err := e.resolveCustomCACert()
@@ -1234,9 +1233,9 @@ func (e *Environment) buildKongEnv() []string {
 		env[k] = v
 	}
 
-	// Plugin-server env (Go plugins): point Kong at the built binaries so it
+	// Plugin-server env: point Kong at the prepared plugin server runtimes so it
 	// launches them as embedded plugin servers.
-	for k, v := range sidecar.PluginServerEnv(e.cfg.ExternalPlugins(), defaultKongPrefix, sidecar.GoBinDir) {
+	for k, v := range pluginserver.EnvFromSpecs(e.pluginServerSpecs()) {
 		env[k] = v
 	}
 

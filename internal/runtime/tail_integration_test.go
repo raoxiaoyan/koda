@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/kong/koda/internal/config"
-	"github.com/kong/koda/internal/sidecar"
+	"github.com/kong/koda/internal/pluginserver"
 	"github.com/kong/koda/internal/versions"
 )
 
@@ -239,7 +239,7 @@ func TestTailFileAfterRunShowsPersistentGoPluginStdoutLogs(t *testing.T) {
 	lastContent := ""
 	var lastErr error
 	for {
-		content, err := env.TailFile(ctx, projectDir, sidecar.PluginServerLogPath("go-hello"), 200, false)
+		content, err := env.TailFile(ctx, projectDir, pluginserver.LogPath("go-hello"), 200, false)
 		if err == nil {
 			lastContent = content
 			if strings.Contains(content, marker) {
