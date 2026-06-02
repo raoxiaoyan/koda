@@ -12,9 +12,8 @@ import (
 	"strings"
 	"time"
 
-	dockernetwork "github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/mount"
+	dockernetwork "github.com/docker/docker/api/types/network"
 	dockervolume "github.com/docker/docker/api/types/volume"
 	dockerclient "github.com/docker/docker/client"
 
@@ -65,22 +64,19 @@ func (e *Environment) runMigrations(ctx context.Context) error {
 		cmd = []string{"kong", "migrations", "bootstrap"}
 	}
 	name := e.ns.ContainerName("migrations")
-	kongImage := e.kongImage()
+	helperSpec, err := e.ResolveMigrationSpec()
+	if err != nil {
+		return err
+	}
 
 	resp, err := e.cli.ContainerCreate(ctx, &container.Config{
-		Image: kongImage,
+		Image: helperSpec.KongImage,
 		Cmd:   cmd,
-		Env:   e.buildKongEnv(nil),
+		Env:   helperSpec.KongEnv,
 		// No User: run as kong to write Kong-owned dirs
 	}, &container.HostConfig{
-		NetworkMode: container.NetworkMode(e.ns.NetworkName()),
-		// Mount the servroot volume so Kong has a writable /kong/servroot
-		// regardless of how /kong is owned in the image layer.
-		Mounts: []mount.Mount{{
-			Type:   mount.TypeVolume,
-			Source: e.runtimeVolumeName(),
-			Target: defaultKongPrefix,
-		}},
+		NetworkMode: helperSpec.NetworkMode,
+		Mounts:      helperSpec.Mounts,
 	}, nil, nil, name)
 	if err != nil {
 		return err
@@ -167,17 +163,13 @@ func (e *Environment) clearRuntimeVolume(ctx context.Context) error {
 func (e *Environment) runRuntimeHelper(ctx context.Context, name string, cmd []string) error {
 	containerName := e.ns.ContainerName(name)
 	e.removeContainer(ctx, containerName) //nolint:errcheck
-	kongImage := e.kongImage()
+	helperSpec := e.ResolveRuntimeHelperSpec()
 	resp, err := e.cli.ContainerCreate(ctx, &container.Config{
-		Image: kongImage,
+		Image: helperSpec.KongImage,
 		User:  "root",
 		Cmd:   cmd,
 	}, &container.HostConfig{
-		Mounts: []mount.Mount{{
-			Type:   mount.TypeVolume,
-			Source: e.runtimeVolumeName(),
-			Target: defaultKongPrefix,
-		}},
+		Mounts: helperSpec.Mounts,
 	}, nil, nil, containerName)
 	if err != nil {
 		return err

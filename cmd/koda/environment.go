@@ -8,6 +8,7 @@ import (
 	dockerclient "github.com/docker/docker/client"
 	"github.com/spf13/cobra"
 
+	"github.com/kong/koda/internal/app"
 	"github.com/kong/koda/internal/builder"
 	"github.com/kong/koda/internal/buildinfo"
 	"github.com/kong/koda/internal/log"
@@ -124,15 +125,19 @@ Examples:
 			if err != nil {
 				return err
 			}
-			effectiveNoCache := noCache || force
-
-			baseImg := e.cfg.Gateway.Image
-			if baseImg == "" {
-				if !kv.HasImageForEdition(e.cfg.Gateway.Edition) {
-					return fmt.Errorf("no %s image configured for Kong %s", e.cfg.Gateway.Edition, kv.Version)
-				}
-				baseImg = kv.ImageRef(e.cfg.Gateway.Edition)
+			plan, err := app.PrepareBuild(app.BuildPrepareInput{
+				Config:         e.resolved,
+				Version:        kv,
+				Planner:        runtimeEnv,
+				Force:          force,
+				NoCache:        noCache,
+				DockerfilePath: dockerfilePath,
+			})
+			if err != nil {
+				return err
 			}
+
+			baseImg := plan.Image.BaseImage
 
 			ctx, cancel := sigctx()
 			defer cancel()
@@ -154,23 +159,22 @@ Examples:
 			testImg := imageSpec.TestImage
 
 			log.Info("Building test image",
-				"kong", kv.Version,
-				"edition", e.cfg.Gateway.Edition,
+				"kong", plan.Version.Version,
+				"edition", plan.Image.Edition,
 				"base", baseImg,
-				"test", testImg,
-				"no-cache", effectiveNoCache,
-				"force", force,
+				"test", plan.Image.TestImage,
+				"no-cache", plan.NoCache,
+				"force", plan.Force,
 			)
 
-			if effectiveNoCache && builder.ImageExists(ctx, e.cli, testImg) {
+			if plan.NoCache && builder.ImageExists(ctx, e.cli, testImg) {
 				log.Step("Removing cached image %s (forced rebuild)", testImg)
 				if _, err := e.cli.ImageRemove(ctx, testImg, image.RemoveOptions{Force: true}); err != nil {
 					log.Warnf("Could not remove %s: %v", testImg, err)
 				}
 			}
 
-			imageSpec.BaseImage = baseImg
-			if err := builder.BuildImageSpec(ctx, e.cli, imageSpec, effectiveNoCache); err != nil {
+			if err := builder.BuildImageSpec(ctx, e.cli, plan.Image, plan.NoCache); err != nil {
 				log.ClassifyError(err)
 				return err
 			}

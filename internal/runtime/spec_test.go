@@ -48,8 +48,8 @@ func TestResolveRuntimeSpecIncludesTrustEnvAndMounts(t *testing.T) {
 
 	e := &Environment{
 		cfg: &config.ProjectConfig{
-			Gateway: config.GatewayConfig{Edition: "oss", Image: "kong:3.9"},
-			Runtime: config.RuntimeConfig{CustomCACert: caCertPath},
+			Gateway:    config.GatewayConfig{Edition: "oss", Image: "kong:3.9"},
+			Runtime:    config.RuntimeConfig{CustomCACert: caCertPath},
 			KongConfig: config.KongEnvConfig{Env: map[string]string{}},
 		},
 		kv: kv,
@@ -85,5 +85,49 @@ func TestResolveRuntimeSpecIncludesTrustEnvAndMounts(t *testing.T) {
 	}
 	if !foundMount {
 		t.Fatal("expected custom CA mount in runtime spec")
+	}
+}
+
+func TestResolveMigrationSpecIncludesTrustEnvAndRuntimeVolume(t *testing.T) {
+	tmpDir := t.TempDir()
+	caCertPath := filepath.Join(tmpDir, "ca.pem")
+	if err := writeTestCACert(caCertPath); err != nil {
+		t.Fatalf("writeTestCACert: %v", err)
+	}
+
+	kv := &versions.KongVersion{Version: "3.9.0"}
+	kv.Env.Defaults = map[string]string{}
+
+	e := &Environment{
+		ns: Namespace{Base: "spec-test"},
+		cfg: &config.ProjectConfig{
+			Gateway:    config.GatewayConfig{Edition: "oss", Image: "kong:3.9"},
+			Runtime:    config.RuntimeConfig{CustomCACert: caCertPath},
+			KongConfig: config.KongEnvConfig{Env: map[string]string{}},
+		},
+		kv: kv,
+	}
+
+	helperSpec, err := e.ResolveMigrationSpec()
+	if err != nil {
+		t.Fatalf("ResolveMigrationSpec: %v", err)
+	}
+	if helperSpec.KongImage == "" {
+		t.Fatal("expected migration helper image")
+	}
+	if len(helperSpec.Mounts) != 1 || helperSpec.Mounts[0].Target != defaultKongPrefix {
+		t.Fatalf("unexpected helper mounts: %#v", helperSpec.Mounts)
+	}
+	envMap := make(map[string]string)
+	for _, pair := range helperSpec.KongEnv {
+		parts := splitEnvVar(pair)
+		if len(parts) == 2 {
+			envMap[parts[0]] = parts[1]
+		}
+	}
+	for _, varName := range cacert.RuntimeEnvKeys() {
+		if envMap[varName] != cacert.RuntimeMountPath {
+			t.Fatalf("%s = %q, want %q", varName, envMap[varName], cacert.RuntimeMountPath)
+		}
 	}
 }

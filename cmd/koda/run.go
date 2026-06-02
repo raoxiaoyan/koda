@@ -9,6 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/kong/koda/internal/app"
 	"github.com/kong/koda/internal/log"
 	"github.com/kong/koda/internal/versions"
 )
@@ -40,7 +41,24 @@ running tests so the happy path always works.`,
 			ctx, cancel := sigctx()
 			defer cancel()
 
-			if autoUp {
+			bustedArgs := args
+			if cmd.ArgsLenAtDash() >= 0 {
+				bustedArgs = args[cmd.ArgsLenAtDash():]
+			}
+
+			plan, err := app.PrepareRun(ctx, app.RunPrepareInput{
+				Config:      e.resolved,
+				Version:     kv,
+				Planner:     env,
+				ProjectPath: e.projectPath,
+				AutoUp:      autoUp,
+				BustedArgs:  bustedArgs,
+			})
+			if err != nil {
+				return err
+			}
+
+			if plan.AutoUp {
 				if err := env.Up(ctx, e.projectPath); err != nil {
 					log.ClassifyError(err)
 					return err
@@ -55,12 +73,7 @@ running tests so the happy path always works.`,
 				}
 			}
 
-			bustedArgs := args
-			if cmd.ArgsLenAtDash() >= 0 {
-				bustedArgs = args[cmd.ArgsLenAtDash():]
-			}
-
-			if err := env.RunTests(ctx, e.projectPath, bustedArgs); err != nil {
+			if err := env.RunTests(ctx, plan.Runtime.ProjectRoot, plan.BustedArgs); err != nil {
 				log.ClassifyError(err)
 				return err
 			}
@@ -186,8 +199,6 @@ func newMatrixCmd() *cobra.Command {
 					results[i] = res
 				}()
 			}
-
-			wg.Wait()
 			log.PrintMatrixSummary(results)
 
 			for _, r := range results {

@@ -8,12 +8,11 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/kong/koda/internal/app"
 	"github.com/kong/koda/internal/assets"
 	"github.com/kong/koda/internal/config"
 	"github.com/kong/koda/internal/log"
 	"github.com/kong/koda/internal/runtime"
-	"github.com/kong/koda/internal/trust"
-	"github.com/kong/koda/internal/versions"
 )
 
 func newShellCmd() *cobra.Command {
@@ -115,11 +114,38 @@ func newDoctorCmd() *cobra.Command {
 
 			allOK := true
 			e, setupErr := setup()
-			var resolvedKV *versions.KongVersion
+			var doctorPlan *app.DoctorExecutionPlan
+			var runtimeEnv *runtime.Environment
 			var licenseStatus gatewayLicenseStatus
 			var licenseErr error
 
 			// 1. Docker
+
+			if setupErr == nil {
+				resolvedKV, resolvedErr := e.resolveVersion()
+				if resolvedErr != nil {
+					log.Error("Could not resolve Kong version", "err", resolvedErr)
+					allOK = false
+				} else {
+					runtimeEnv, setupErr = e.makeEnv(resolvedKV)
+					if setupErr != nil {
+						log.Error("Could not prepare runtime environment", "err", setupErr)
+						allOK = false
+					} else {
+						var planErr error
+						doctorPlan, planErr = app.PrepareDoctor(context.Background(), app.DoctorPrepareInput{
+							Config:      e.resolved,
+							Version:     resolvedKV,
+							Planner:     runtimeEnv,
+							ProjectPath: e.projectPath,
+						})
+						if planErr != nil {
+							log.Error("Could not prepare doctor execution plan", "err", planErr)
+							allOK = false
+						}
+					}
+				}
+			}
 			if setupErr == nil {
 				info, err := e.cli.Info(context.Background())
 				if err != nil {
@@ -182,68 +208,52 @@ func newDoctorCmd() *cobra.Command {
 			if setupErr == nil {
 				if strings.TrimSpace(e.cfg.Runtime.CustomCACert) == "" {
 					log.Info("Custom CA certificate not configured")
-				} else if resolvedTrust, err := trust.ResolveOptional(e.cfg.Runtime.CustomCACert); err != nil {
-					log.Error("Custom CA certificate invalid", "err", err)
-					allOK = false
-				} else {
-					fingerprint := resolvedTrust.SHA256
+				} else if doctorPlan != nil && doctorPlan.Trust != nil && doctorPlan.Trust.Enabled {
+					fingerprint := doctorPlan.Trust.SHA256
 					if len(fingerprint) > 12 {
 						fingerprint = fingerprint[:12]
 					}
-					log.Success("Custom CA certificate valid", "path", resolvedTrust.ResolvedPath, "sha256", fingerprint)
+					log.Success("Custom CA certificate valid", "path", doctorPlan.Trust.ResolvedPath, "sha256", fingerprint)
+				} else {
+					log.Error("Custom CA certificate invalid", "err", fmt.Errorf("could not resolve trust plan"))
+					allOK = false
 				}
 			}
 
 			// 7. Assets
 			if setupErr == nil {
-				resolved, resolvedErr := e.resolveVersion()
-				resolvedKV = resolved
-				if resolvedErr != nil {
-					log.Error("Could not resolve Kong version", "err", resolvedErr)
-					allOK = false
-				} else {
-					runtimeEnv, envErr := e.makeEnv(resolvedKV)
-					if envErr != nil {
-						log.Error("Could not prepare runtime environment", "err", envErr)
-						allOK = false
-					} else if assetsResolution, err := runtimeEnv.ResolveAssets(context.Background()); err != nil {
-						log.Error("Configured test assets invalid", "err", err)
-						allOK = false
-					} else {
+				if doctorPlan != nil {
+					assetsResolution := doctorPlan.Assets
+					if assetsResolution.Source != "" {
 						sourceSuffix := ""
 						if assetsResolution.Source == assets.SourceLocal {
 							sourceSuffix = ":" + assetsResolution.Mode.String()
 						}
 						log.Info("Assets source", "source", string(assetsResolution.Source)+sourceSuffix, "reason", assetsResolution.Reason)
-						if err := validateAssetsForBuild(context.Background(), runtimeEnv); err != nil {
-							log.Error("Configured test assets invalid", "err", err)
-							allOK = false
-						} else {
-							log.Success("Configured test assets validated")
-						}
+					}
+				}
+				if runtimeEnv != nil {
+					if err := validateAssetsForBuild(context.Background(), runtimeEnv); err != nil {
+						log.Error("Configured test assets invalid", "err", err)
+						allOK = false
+					} else {
+						log.Success("Configured test assets validated")
 					}
 				}
 			}
 
 			// 8. EE checks
 			if setupErr == nil && e.cfg.Gateway.Edition == "enterprise" {
-				var resolvedErr error
-				if resolvedKV == nil {
-					resolvedKV, resolvedErr = e.resolveVersion()
-				}
-				if resolvedErr == nil && resolvedKV != nil {
-					eeImg := e.cfg.Gateway.Image
-					if eeImg == "" {
-						eeImg = resolvedKV.ImageRef("enterprise")
-					}
+				if doctorPlan != nil && doctorPlan.Version != nil {
+					eeImg := doctorPlan.Image.BaseImage
 					if eeImg != ":" {
 						log.Success("EE image configured", "image", eeImg)
 					} else {
-						log.Error("EE image not configured", "version", resolvedKV.Version)
+						log.Error("EE image not configured", "version", doctorPlan.Version.Version)
 						allOK = false
 					}
 				} else {
-					log.Error("Could not resolve Kong version from configured image", "err", resolvedErr)
+					log.Error("Could not resolve Kong version from configured image", "err", fmt.Errorf("doctor execution plan unavailable"))
 					allOK = false
 				}
 				if licenseStatus.Source == "" {

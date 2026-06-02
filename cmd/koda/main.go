@@ -87,6 +87,7 @@ concurrent matrix testing, and a first-class developer experience.`,
 type env struct {
 	cli         *dockerclient.Client
 	cfg         *config.ProjectConfig
+	resolved    *app.ResolvedConfig
 	configMeta  config.LoadMetadata
 	registry    *versions.Registry
 	projectPath string
@@ -147,7 +148,7 @@ func setup() (*env, error) {
 		return nil, err
 	}
 
-	return &env{cli: cli, cfg: cfg, configMeta: loadMeta, registry: registry, projectPath: projectPath, versionsDir: runtimeVersionsDir}, nil
+	return &env{cli: cli, cfg: cfg, resolved: resolved, configMeta: loadMeta, registry: registry, projectPath: projectPath, versionsDir: runtimeVersionsDir}, nil
 }
 
 func loadConfigWithFallback(projectPath, cwd string, allowCurrentDirFallback bool) (*config.ProjectConfig, config.LoadMetadata, error) {
