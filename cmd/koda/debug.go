@@ -35,7 +35,7 @@ func newShellCmd() *cobra.Command {
 			}
 			ctx, cancel := sigctx()
 			defer cancel()
-			return env.Shell(ctx, e.projectPath)
+			return env.Operations().Shell(ctx, e.projectPath)
 		},
 	}
 }
@@ -83,7 +83,7 @@ func newTailCmd() *cobra.Command {
 				filePath = args[0]
 			}
 
-			content, err := env.TailFile(ctx, e.projectPath, filePath, lines, follow)
+			content, err := env.Operations().TailFile(ctx, e.projectPath, filePath, lines, follow)
 			if err != nil {
 				log.Warnf("Tail failed: %v", err)
 				log.Infof("Run 'koda run' first, or use 'koda tail -f' while tests are starting")
@@ -233,7 +233,7 @@ func newDoctorCmd() *cobra.Command {
 					}
 				}
 				if runtimeEnv != nil {
-					if err := validateAssetsForBuild(context.Background(), runtimeEnv); err != nil {
+					if err := validateAssetsForBuild(context.Background(), runtimeEnv.Volumes()); err != nil {
 						log.Error("Configured test assets invalid", "err", err)
 						allOK = false
 					} else {

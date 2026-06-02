@@ -186,18 +186,12 @@ func (e *Environment) ensureAssets(ctx context.Context) error {
 	return nil
 }
 
-// PrepareAssets validates and materializes the configured spec assets into the
-// host cache. Commands that do not otherwise start the runtime can call this to
-// fail early on invalid asset sources or refs.
-func (e *Environment) PrepareAssets(ctx context.Context) error {
-	return e.ensureAssets(ctx)
-}
-
 // EnsureTestImage builds the koda test image when it is not already cached
 // locally. It is a side-effect-free check + build (no postgres, no
 // migrations) used by `koda run` to auto-recover when the user runs tests
 // without an explicit prior `koda build`.
-func (e *Environment) EnsureTestImage(ctx context.Context) (string, error) {
+func (x *ImageExecutor) EnsureTestImage(ctx context.Context) (string, error) {
+	e := x.env
 	if err := e.validateCustomCACert(); err != nil {
 		return "", err
 	}
@@ -217,7 +211,7 @@ func (e *Environment) EnsureTestImage(ctx context.Context) (string, error) {
 	}
 
 	log.Step("Test image %s not found — building once (use 'koda build' to do this explicitly)", testImg)
-	if err := e.pullImage(ctx, baseImg); err != nil {
+	if err := e.Images().pullImage(ctx, baseImg); err != nil {
 		return "", fmt.Errorf("pulling base image %s: %w", baseImg, err)
 	}
 	if err := builder.EnsureImageSpec(ctx, e.cli, imageSpec); err != nil {

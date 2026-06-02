@@ -41,6 +41,11 @@ func WaitForContainer(ctx context.Context, cli *client.Client, name string, time
 	}
 }
 
+func (x *NetworkExecutor) WaitForContainer(ctx context.Context, name string, timeout time.Duration) error {
+	e := x.env
+	return WaitForContainer(ctx, e.cli, name, timeout)
+}
+
 func containerHealthState(ctx context.Context, cli *client.Client, name string) (string, error) {
 	info, err := cli.ContainerInspect(ctx, name)
 	if err != nil {

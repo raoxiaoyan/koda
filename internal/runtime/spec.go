@@ -1,9 +1,13 @@
 package runtime
 
 import (
+	"context"
+	"fmt"
+
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/mount"
 	"github.com/kong/koda/internal/builder"
+	"github.com/kong/koda/internal/log"
 	"github.com/kong/koda/internal/trust"
 )
 
@@ -36,6 +40,27 @@ func (e *Environment) ResolveImageSpec(forceExport bool) (builder.ImageSpec, err
 		e.ensureDockerfile(forceExport),
 		trustResolution,
 	), nil
+}
+
+func (x *ImageExecutor) PrepareTestImage(ctx context.Context, forceExport bool) error {
+	e := x.env
+	baseImg := e.baseImage()
+	if e.cfg.Gateway.Image == "" && !e.kv.HasImageForEdition(e.cfg.Gateway.Edition) {
+		return fmt.Errorf("no %s image configured for Kong %s", e.cfg.Gateway.Edition, e.kv.Version)
+	}
+	log.Step("Pulling base Kong image %s", baseImg)
+	if err := x.pullImage(ctx, baseImg); err != nil {
+		return fmt.Errorf("pulling %s: %w", baseImg, err)
+	}
+
+	imageSpec, err := e.ResolveImageSpec(forceExport)
+	if err != nil {
+		return err
+	}
+	if err := builder.EnsureImageSpec(ctx, e.cli, imageSpec); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (e *Environment) ResolveRuntimeSpec(projectPath string, pluginReadOnly bool, sidecarEnv map[string]string) (RuntimeSpec, error) {
@@ -71,7 +96,7 @@ func (e *Environment) ResolveMigrationSpec() (RuntimeHelperSpec, error) {
 		KongEnv:   e.buildKongEnvWithTrust(nil, runtimeTrust),
 		Mounts: []mount.Mount{{
 			Type:   mount.TypeVolume,
-			Source: e.runtimeVolumeName(),
+			Source: e.Volumes().runtimeVolumeName(),
 			Target: defaultKongPrefix,
 		}},
 		NetworkMode: container.NetworkMode(e.ns.NetworkName()),
@@ -83,7 +108,7 @@ func (e *Environment) ResolveRuntimeHelperSpec() RuntimeHelperSpec {
 		KongImage: e.kongImage(),
 		Mounts: []mount.Mount{{
 			Type:   mount.TypeVolume,
-			Source: e.runtimeVolumeName(),
+			Source: e.Volumes().runtimeVolumeName(),
 			Target: defaultKongPrefix,
 		}},
 	}

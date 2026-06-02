@@ -106,7 +106,8 @@ func (e *Environment) kongImage() string {
 	return e.ResolveTestImage()
 }
 
-func (e *Environment) pullImage(ctx context.Context, ref string) error {
+func (x *ImageExecutor) pullImage(ctx context.Context, ref string) error {
+	e := x.env
 	_, _, err := e.cli.ImageInspectWithRaw(ctx, ref)
 	if err == nil {
 		log.Debugf("Image %s found in local cache", ref)
@@ -144,7 +145,7 @@ func (e *Environment) kongMountsWithTrust(projectPath string, pluginReadOnly boo
 		},
 		{
 			Type:   mount.TypeVolume,
-			Source: e.runtimeVolumeName(),
+			Source: e.Volumes().runtimeVolumeName(),
 			Target: defaultKongPrefix,
 		},
 	}
@@ -155,10 +156,10 @@ func (e *Environment) kongMountsWithTrust(projectPath string, pluginReadOnly boo
 	// Docker-managed volume populated over the API so remote/VM daemons such as
 	// Colima do not need direct access to the cache path.
 	if e.assetsDir != "" {
-		log.Debugf("Mounting test assets volume %s", e.assetsVolumeName())
+		log.Debugf("Mounting test assets volume %s", e.Volumes().assetsVolumeName())
 		mounts = append(mounts, mount.Mount{
 			Type:     mount.TypeVolume,
-			Source:   e.assetsVolumeName(),
+			Source:   e.Volumes().assetsVolumeName(),
 			Target:   "/kong",
 			ReadOnly: true,
 		})

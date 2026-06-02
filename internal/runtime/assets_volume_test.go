@@ -105,8 +105,8 @@ func TestKongMountsUseAssetsVolume(t *testing.T) {
 	if assetsMount.Type != mount.TypeVolume {
 		t.Fatalf("expected assets mount type %q, got %q", mount.TypeVolume, assetsMount.Type)
 	}
-	if assetsMount.Source != env.assetsVolumeName() {
-		t.Fatalf("expected assets volume %q, got %q", env.assetsVolumeName(), assetsMount.Source)
+	if assetsMount.Source != env.Volumes().assetsVolumeName() {
+		t.Fatalf("expected assets volume %q, got %q", env.Volumes().assetsVolumeName(), assetsMount.Source)
 	}
 	if assetsMount.Target != "/kong" {
 		t.Fatalf("expected assets target /kong, got %q", assetsMount.Target)
@@ -117,7 +117,7 @@ func TestKongMountsUseAssetsVolume(t *testing.T) {
 	if mounts[0].Type != mount.TypeBind || mounts[0].Source != "/tmp/plugin" {
 		t.Fatalf("expected plugin bind mount to remain first, got %#v", mounts[0])
 	}
-	if mounts[1].Type != mount.TypeVolume || mounts[1].Source != env.runtimeVolumeName() {
+	if mounts[1].Type != mount.TypeVolume || mounts[1].Source != env.Volumes().runtimeVolumeName() {
 		t.Fatalf("expected runtime volume mount to remain second, got %#v", mounts[1])
 	}
 }

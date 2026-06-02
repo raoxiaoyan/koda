@@ -147,7 +147,7 @@ Examples:
 				return fmt.Errorf("pulling base image: %w", err)
 			}
 
-			warnInvalidAssetsForBuild(ctx, runtimeEnv)
+			warnInvalidAssetsForBuild(ctx, runtimeEnv.Volumes())
 
 			imageSpec, err := runtimeEnv.ResolveImageSpec(force)
 			if err != nil {

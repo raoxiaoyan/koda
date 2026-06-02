@@ -23,12 +23,13 @@ import (
 
 // ── PostgreSQL ────────────────────────────────────────────────────────────────
 
-func (e *Environment) startPostgres(ctx context.Context) error {
+func (x *ServiceExecutor) startPostgres(ctx context.Context) error {
+	e := x.env
 	pgImage := e.kv.PostgresImage()
 	name := e.ns.ContainerName("postgres")
 	e.removeContainer(ctx, name) //nolint:errcheck
 
-	if err := e.pullImage(ctx, pgImage); err != nil {
+	if err := e.Images().pullImage(ctx, pgImage); err != nil {
 		return fmt.Errorf("pulling %s: %w", pgImage, err)
 	}
 
@@ -58,7 +59,8 @@ func (e *Environment) startPostgres(ctx context.Context) error {
 	return e.cli.ContainerStart(ctx, name, container.StartOptions{})
 }
 
-func (e *Environment) runMigrations(ctx context.Context) error {
+func (x *ServiceExecutor) runMigrations(ctx context.Context) error {
+	e := x.env
 	cmd := e.kv.Migrations.BootstrapCmd
 	if len(cmd) == 0 {
 		cmd = []string{"kong", "migrations", "bootstrap"}
@@ -106,13 +108,15 @@ func (e *Environment) runMigrations(ctx context.Context) error {
 
 // ── Runtime volume ────────────────────────────────────────────────────────────
 
-func (e *Environment) runtimeVolumeName() string {
+func (x *VolumeExecutor) runtimeVolumeName() string {
+	e := x.env
 	return e.ns.VolumeName("servroot")
 }
 
-func (e *Environment) ensureRuntimeVolume(ctx context.Context) error {
+func (x *VolumeExecutor) ensureRuntimeVolume(ctx context.Context) error {
+	e := x.env
 	_, err := e.cli.VolumeCreate(ctx, dockervolume.CreateOptions{
-		Name: e.runtimeVolumeName(),
+		Name: x.runtimeVolumeName(),
 		Labels: map[string]string{
 			"koda": "true",
 			"ns":   e.ns.Base,
@@ -120,47 +124,50 @@ func (e *Environment) ensureRuntimeVolume(ctx context.Context) error {
 	})
 	return err
 }
-
-func (e *Environment) prepareRuntimeVolume(ctx context.Context) error {
-	if err := e.ensureRuntimeVolume(ctx); err != nil {
+func (x *VolumeExecutor) prepareRuntimeVolume(ctx context.Context) error {
+	if err := x.ensureRuntimeVolume(ctx); err != nil {
 		return err
 	}
-	return e.runRuntimeHelper(ctx, "runtime-init", []string{
+	e := x.env
+	return e.Services().runRuntimeHelper(ctx, "runtime-init", []string{
 		"bash",
 		"-c",
 		`mkdir -p /kong/servroot/logs /kong/servroot/pids /kong/servroot/sockets && chown -R kong:kong /kong/servroot`,
 	})
 }
 
-func (e *Environment) removeRuntimeVolume(ctx context.Context) error {
-	err := e.cli.VolumeRemove(ctx, e.runtimeVolumeName(), true)
+func (x *VolumeExecutor) removeRuntimeVolume(ctx context.Context) error {
+	e := x.env
+	err := e.cli.VolumeRemove(ctx, x.runtimeVolumeName(), true)
 	if dockerclient.IsErrNotFound(err) {
 		return nil
 	}
 	return err
 }
 
-func (e *Environment) clearRuntimeVolume(ctx context.Context) error {
-	if err := e.removeRuntimeVolume(ctx); err == nil {
-		return e.prepareRuntimeVolume(ctx)
+func (x *VolumeExecutor) clearRuntimeVolume(ctx context.Context) error {
+	e := x.env
+	if err := x.removeRuntimeVolume(ctx); err == nil {
+		return x.prepareRuntimeVolume(ctx)
 	} else {
-		log.Debugf("Could not remove runtime volume %s, clearing contents instead: %v", e.runtimeVolumeName(), err)
+		log.Debugf("Could not remove runtime volume %s, clearing contents instead: %v", x.runtimeVolumeName(), err)
 	}
 
-	if err := e.ensureRuntimeVolume(ctx); err != nil {
+	if err := x.ensureRuntimeVolume(ctx); err != nil {
 		return err
 	}
-	if err := e.runRuntimeHelper(ctx, "runtime-cleanup", []string{
+	if err := e.Services().runRuntimeHelper(ctx, "runtime-cleanup", []string{
 		"bash",
 		"-c",
 		`find /kong/servroot -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true`,
 	}); err != nil {
 		return err
 	}
-	return e.prepareRuntimeVolume(ctx)
+	return x.prepareRuntimeVolume(ctx)
 }
 
-func (e *Environment) runRuntimeHelper(ctx context.Context, name string, cmd []string) error {
+func (x *ServiceExecutor) runRuntimeHelper(ctx context.Context, name string, cmd []string) error {
+	e := x.env
 	containerName := e.ns.ContainerName(name)
 	e.removeContainer(ctx, containerName) //nolint:errcheck
 	helperSpec := e.ResolveRuntimeHelperSpec()
@@ -196,16 +203,18 @@ func (e *Environment) runRuntimeHelper(ctx context.Context, name string, cmd []s
 
 // ── Custom compose services ───────────────────────────────────────────────────
 
-func (e *Environment) startCustomServices(ctx context.Context, projectPath string) error {
+func (x *ServiceExecutor) startCustomServices(ctx context.Context, projectPath string) error {
+	e := x.env
 	if len(e.cfg.Services.CustomCompose) == 0 {
 		return nil
 	}
 
 	log.Step("Starting compose custom services (%d)", len(e.cfg.Services.CustomCompose))
-	return e.startComposeCustomServices(ctx, projectPath)
+	return x.startComposeCustomServices(ctx, projectPath)
 }
 
-func (e *Environment) startComposeCustomServices(ctx context.Context, projectPath string) error {
+func (x *ServiceExecutor) startComposeCustomServices(ctx context.Context, projectPath string) error {
+	e := x.env
 	composeFile, err := e.writeCustomComposeFile(projectPath)
 	if err != nil {
 		return err

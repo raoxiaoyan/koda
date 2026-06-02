@@ -7,7 +7,6 @@ import (
 
 	dockerclient "github.com/docker/docker/client"
 
-	"github.com/kong/koda/internal/builder"
 	"github.com/kong/koda/internal/config"
 	"github.com/kong/koda/internal/log"
 	"github.com/kong/koda/internal/trust"
@@ -88,62 +87,45 @@ func (e *Environment) Up(ctx context.Context, projectPath string) error {
 
 	// Network
 	log.Step("Creating isolated network %s", e.ns.NetworkName())
-	if _, err := EnsureNetwork(ctx, e.cli, e.ns); err != nil {
+	if _, err := e.Networks().Ensure(ctx); err != nil {
 		return err
 	}
 
 	// PostgreSQL
 	if e.cfg.Services.Postgres {
 		log.Step("Starting PostgreSQL (%s)", e.kv.PostgresImage())
-		if err := e.startPostgres(ctx); err != nil {
+		if err := e.Services().startPostgres(ctx); err != nil {
 			return fmt.Errorf("postgres: %w", err)
 		}
 		log.Step("Waiting for PostgreSQL (timeout: %s)", e.timeout)
-		if err := WaitForContainer(ctx, e.cli, e.ns.ContainerName("postgres"), e.timeout); err != nil {
+		if err := e.Networks().WaitForContainer(ctx, e.ns.ContainerName("postgres"), e.timeout); err != nil {
 			return fmt.Errorf("postgres health: %w", err)
 		}
 		log.Success("PostgreSQL is ready")
 	}
 
-	if err := e.startCustomServices(ctx, projectPath); err != nil {
+	if err := e.Services().startCustomServices(ctx, projectPath); err != nil {
 		return fmt.Errorf("custom services: %w", err)
 	}
 
 	// Test image build.
-	baseImg := e.baseImage()
-	if e.cfg.Gateway.Image == "" && !e.kv.HasImageForEdition(e.cfg.Gateway.Edition) {
-		return fmt.Errorf("no %s image configured for Kong %s", e.cfg.Gateway.Edition, e.kv.Version)
-	}
-	log.Step("Pulling base Kong image %s", baseImg)
-	if err := e.pullImage(ctx, baseImg); err != nil {
-		return fmt.Errorf("pulling %s: %w", baseImg, err)
-	}
-
-	// Materialize spec assets to a host cache directory; bind-mounted later.
-	if err := e.ensureAssets(ctx); err != nil {
+	if err := e.Volumes().PrepareAssets(ctx); err != nil {
 		return fmt.Errorf("preparing test assets: %w", err)
 	}
 
-	// Resolve or export the Dockerfile for the current version.
-	// Priority: versions/{version}/Dockerfile.test > embedded Dockerfile.test
-	imageSpec, err := e.ResolveImageSpec(false)
-	if err != nil {
-		return err
-	}
-
-	if err := builder.EnsureImageSpec(ctx, e.cli, imageSpec); err != nil {
+	if err := e.Images().PrepareTestImage(ctx, false); err != nil {
 		return fmt.Errorf("building test image: %w", err)
 	}
 
-	log.Step("Preparing Kong runtime volume %s", e.runtimeVolumeName())
-	if err := e.prepareRuntimeVolume(ctx); err != nil {
+	log.Step("Preparing Kong runtime volume %s", e.Volumes().runtimeVolumeName())
+	if err := e.Volumes().prepareRuntimeVolume(ctx); err != nil {
 		return fmt.Errorf("runtime volume: %w", err)
 	}
 
 	// Migrations
 	if e.cfg.Services.Postgres && e.kv.Migrations.BootstrapRequired {
 		log.Step("Running Kong migrations bootstrap")
-		if err := e.runMigrations(ctx); err != nil {
+		if err := e.Services().runMigrations(ctx); err != nil {
 			return fmt.Errorf("migrations: %w", err)
 		}
 		log.Success("Migrations complete")
@@ -164,12 +146,12 @@ func (e *Environment) Down(ctx context.Context) error {
 	for _, name := range removed {
 		log.Step("Removed %s", name)
 	}
-	if err := RemoveNetwork(ctx, e.cli, e.ns); err != nil {
+	if err := e.Networks().Remove(ctx); err != nil {
 		log.Warnf("Could not remove network: %v", err)
 	} else {
 		log.Step("Removed network %s", e.ns.NetworkName())
 	}
-	removedVolumes, err := e.removeNamespaceVolumes(ctx)
+	removedVolumes, err := e.Volumes().RemoveNamespaceVolumes(ctx)
 	if err != nil {
 		log.Warnf("Could not fully remove namespace volumes: %v", err)
 	}

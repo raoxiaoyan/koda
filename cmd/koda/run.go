@@ -4,15 +4,60 @@ import (
 	"context"
 	"os"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/kong/koda/internal/app"
 	"github.com/kong/koda/internal/log"
+	"github.com/kong/koda/internal/matrix"
 	"github.com/kong/koda/internal/versions"
 )
+
+type matrixRunner struct {
+	env  *env
+	args []string
+}
+
+func (r matrixRunner) RunVersion(ctx context.Context, kv *versions.KongVersion) matrix.Result {
+	start := time.Now()
+	result := matrix.Result{Version: kv.Version, DB: "postgres"}
+
+	env, err := r.env.makeEnv(kv)
+	if err != nil {
+		result.Err = err
+		return result
+	}
+	if err := env.Up(ctx, r.env.projectPath); err != nil {
+		result.Err = err
+		return result
+	}
+	defer env.Down(context.Background()) //nolint:errcheck
+
+	if err := env.Operations().RunTests(ctx, r.env.projectPath, r.args); err != nil {
+		result.Err = err
+		result.Failed = 1
+	} else {
+		result.Passed = 1
+	}
+	result.Elapsed = time.Since(start)
+	return result
+}
+
+func toLogMatrixResults(results []matrix.Result) []log.MatrixResult {
+	converted := make([]log.MatrixResult, len(results))
+	for i, result := range results {
+		converted[i] = log.MatrixResult{
+			Version: result.Version,
+			DB:      result.DB,
+			Passed:  result.Passed,
+			Failed:  result.Failed,
+			Elapsed: result.Elapsed,
+			Err:     result.Err,
+		}
+	}
+	return converted
+}
 
 func newRunCmd() *cobra.Command {
 	var autoUp bool
@@ -67,13 +112,13 @@ running tests so the happy path always works.`,
 				// --auto-up=false skips postgres/migrations but we still need the
 				// test image to exist — otherwise RunTests fails opaquely. Build
 				// it on the fly when absent so 'koda run' on a cold cache works.
-				if _, err := env.EnsureTestImage(ctx); err != nil {
+				if _, err := env.Images().EnsureTestImage(ctx); err != nil {
 					log.ClassifyError(err)
 					return err
 				}
 			}
 
-			if err := env.RunTests(ctx, plan.Runtime.ProjectRoot, plan.BustedArgs); err != nil {
+			if err := env.Operations().RunTests(ctx, plan.Runtime.ProjectRoot, plan.BustedArgs); err != nil {
 				log.ClassifyError(err)
 				return err
 			}
@@ -85,7 +130,7 @@ running tests so the happy path always works.`,
 }
 
 func newMatrixCmd() *cobra.Command {
-	matrix := &cobra.Command{
+	matrixCmd := &cobra.Command{
 		Use:   "test",
 		Short: "Run tests (use --matrix for concurrent multi-version testing)",
 	}
@@ -124,24 +169,13 @@ func newMatrixCmd() *cobra.Command {
 					return err
 				}
 				defer env.Down(context.Background()) //nolint:errcheck
-				return env.RunTests(ctx, e.projectPath, bustedArgs)
+				return env.Operations().RunTests(ctx, e.projectPath, bustedArgs)
 			}
 
 			// Matrix run
-			var kvs []*versions.KongVersion
-			if len(e.cfg.Matrix.GatewayVersions) > 0 {
-				for _, v := range e.cfg.Matrix.GatewayVersions {
-					kv, err := e.registry.Resolve(v)
-					if err != nil {
-						return err
-					}
-					kvs = append(kvs, kv)
-				}
-			} else {
-				kvs = e.registry.InRange(e.cfg.Compatibility.MinVersion, e.cfg.Compatibility.MaxVersion)
-				if len(kvs) == 0 {
-					kvs = e.registry.All()
-				}
+			kvs, err := matrix.ResolveVersions(e.cfg, e.registry)
+			if err != nil {
+				return err
 			}
 
 			concurrency := e.cfg.Matrix.Concurrency
@@ -161,56 +195,18 @@ func newMatrixCmd() *cobra.Command {
 			ctx, cancel := sigctx()
 			defer cancel()
 
-			sem := make(chan struct{}, concurrency)
-			results := make([]log.MatrixResult, len(kvs))
-			var wg sync.WaitGroup
+			coordinator := matrix.Coordinator{Concurrency: concurrency, Runner: matrixRunner{env: e, args: bustedArgs}}
+			results := coordinator.Run(ctx, kvs)
+			log.PrintMatrixSummary(toLogMatrixResults(results))
 
-			for i, kv := range kvs {
-				i, kv := i, kv
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					sem <- struct{}{}
-					defer func() { <-sem }()
-
-					start := time.Now()
-					res := log.MatrixResult{Version: kv.Version, DB: "postgres"}
-
-					env, err := e.makeEnv(kv)
-					if err != nil {
-						res.Err = err
-						results[i] = res
-						return
-					}
-					if err := env.Up(ctx, e.projectPath); err != nil {
-						res.Err = err
-						results[i] = res
-						return
-					}
-					defer env.Down(context.Background()) //nolint:errcheck
-
-					if err := env.RunTests(ctx, e.projectPath, bustedArgs); err != nil {
-						res.Err = err
-						res.Failed = 1
-					} else {
-						res.Passed = 1
-					}
-					res.Elapsed = time.Since(start)
-					results[i] = res
-				}()
-			}
-			log.PrintMatrixSummary(results)
-
-			for _, r := range results {
-				if r.Err != nil || r.Failed > 0 {
-					os.Exit(1)
-				}
+			if matrix.HasFailures(results) {
+				os.Exit(1)
 			}
 			return nil
 		},
 	}
 	run.Flags().BoolVar(&matrixMode, "matrix", false, "Run concurrently across all compatible Kong versions")
 	run.Flags().StringVar(&mode, "mode", "parallel", "parallel or serial")
-	matrix.AddCommand(run)
-	return matrix
+	matrixCmd.AddCommand(run)
+	return matrixCmd
 }

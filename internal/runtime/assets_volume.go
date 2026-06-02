@@ -25,12 +25,19 @@ import (
 // the destroy+resync cycle entirely.
 const assetsDescriptorLabel = "koda.assets-descriptor"
 
-func (e *Environment) assetsVolumeName() string {
+func (x *VolumeExecutor) assetsVolumeName() string {
+	e := x.env
 	return e.ns.VolumeName("assets")
 }
 
-func (e *Environment) ensureAssetsVolume(ctx context.Context) error {
-	if err := e.ensureAssets(ctx); err != nil {
+func (x *VolumeExecutor) PrepareAssets(ctx context.Context) error {
+	e := x.env
+	return e.ensureAssets(ctx)
+}
+
+func (x *VolumeExecutor) ensureAssetsVolume(ctx context.Context) error {
+	e := x.env
+	if err := x.PrepareAssets(ctx); err != nil {
 		return err
 	}
 	if e.assetsDir == "" {
@@ -38,15 +45,15 @@ func (e *Environment) ensureAssetsVolume(ctx context.Context) error {
 	}
 
 	descriptor := assetsDescriptorHash(e.assetsDir)
-	if existing, ok, err := e.inspectAssetsVolume(ctx); err == nil && ok && existing.Labels[assetsDescriptorLabel] == descriptor {
-		log.Debugf("assets volume %s already in sync (descriptor=%s)", e.assetsVolumeName(), descriptor)
+	if existing, ok, err := x.inspectAssetsVolume(ctx); err == nil && ok && existing.Labels[assetsDescriptorLabel] == descriptor {
+		log.Debugf("assets volume %s already in sync (descriptor=%s)", x.assetsVolumeName(), descriptor)
 		return nil
 	}
 
 	return seedAssetsVolume(ctx, descriptor,
-		e.removeAssetsVolume,
-		e.createAssetsVolume,
-		e.copyAssetsToVolume,
+		x.removeAssetsVolume,
+		x.createAssetsVolume,
+		x.copyAssetsToVolume,
 	)
 }
 
@@ -105,8 +112,9 @@ func assetsDescriptorHash(dir string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-func (e *Environment) inspectAssetsVolume(ctx context.Context) (dockervolume.Volume, bool, error) {
-	v, err := e.cli.VolumeInspect(ctx, e.assetsVolumeName())
+func (x *VolumeExecutor) inspectAssetsVolume(ctx context.Context) (dockervolume.Volume, bool, error) {
+	e := x.env
+	v, err := e.cli.VolumeInspect(ctx, x.assetsVolumeName())
 	if err != nil {
 		if dockerclient.IsErrNotFound(err) {
 			return dockervolume.Volume{}, false, nil
@@ -116,7 +124,8 @@ func (e *Environment) inspectAssetsVolume(ctx context.Context) (dockervolume.Vol
 	return v, true, nil
 }
 
-func (e *Environment) createAssetsVolume(ctx context.Context, descriptor string) error {
+func (x *VolumeExecutor) createAssetsVolume(ctx context.Context, descriptor string) error {
+	e := x.env
 	labels := map[string]string{
 		"koda": "true",
 		"ns":   e.ns.Base,
@@ -125,14 +134,15 @@ func (e *Environment) createAssetsVolume(ctx context.Context, descriptor string)
 		labels[assetsDescriptorLabel] = descriptor
 	}
 	_, err := e.cli.VolumeCreate(ctx, dockervolume.CreateOptions{
-		Name:   e.assetsVolumeName(),
+		Name:   x.assetsVolumeName(),
 		Labels: labels,
 	})
 	return err
 }
 
-func (e *Environment) removeAssetsVolume(ctx context.Context) error {
-	err := e.cli.VolumeRemove(ctx, e.assetsVolumeName(), true)
+func (x *VolumeExecutor) removeAssetsVolume(ctx context.Context) error {
+	e := x.env
+	err := e.cli.VolumeRemove(ctx, x.assetsVolumeName(), true)
 	if dockerclient.IsErrNotFound(err) {
 		return nil
 	}
@@ -148,7 +158,8 @@ func (e *Environment) assetsSyncImage() string {
 	return e.kongImage()
 }
 
-func (e *Environment) copyAssetsToVolume(ctx context.Context) error {
+func (x *VolumeExecutor) copyAssetsToVolume(ctx context.Context) error {
+	e := x.env
 	archive, err := tarDirectory(e.assetsDir)
 	if err != nil {
 		return err
@@ -165,7 +176,7 @@ func (e *Environment) copyAssetsToVolume(ctx context.Context) error {
 	}, &container.HostConfig{
 		Mounts: []mount.Mount{{
 			Type:   mount.TypeVolume,
-			Source: e.assetsVolumeName(),
+			Source: x.assetsVolumeName(),
 			Target: "/volume",
 		}},
 	}, nil, nil, containerName)

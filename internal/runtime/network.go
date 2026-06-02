@@ -114,3 +114,12 @@ func RemoveNetwork(ctx context.Context, cli *client.Client, ns Namespace) error 
 	}
 	return nil
 }
+
+func (x *NetworkExecutor) Ensure(ctx context.Context) (string, error) {
+	e := x.env
+	return EnsureNetwork(ctx, e.cli, e.ns)
+}
+func (x *NetworkExecutor) Remove(ctx context.Context) error {
+	e := x.env
+	return RemoveNetwork(ctx, e.cli, e.ns)
+}

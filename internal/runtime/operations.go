@@ -23,15 +23,16 @@ import (
 // ── Test execution ────────────────────────────────────────────────────────────
 
 // RunTests executes busted inside the Kong test container.
-func (e *Environment) RunTests(ctx context.Context, projectPath string, bustedArgs []string) error {
+func (x *OperationExecutor) RunTests(ctx context.Context, projectPath string, bustedArgs []string) error {
+	e := x.env
 	e.checkDeprecatedEnv()
 	if err := e.validateCustomCACert(); err != nil {
 		return err
 	}
-	if err := e.ensureAssetsVolume(ctx); err != nil {
+	if err := e.Volumes().ensureAssetsVolume(ctx); err != nil {
 		return err
 	}
-	if err := e.clearRuntimeVolume(ctx); err != nil {
+	if err := e.Volumes().clearRuntimeVolume(ctx); err != nil {
 		return fmt.Errorf("resetting Kong runtime volume: %w", err)
 	}
 	specDir := e.cfg.Test.SpecDir
@@ -126,16 +127,17 @@ func (e *Environment) RunTests(ctx context.Context, projectPath string, bustedAr
 
 // Shell opens an interactive bash shell with TTY support.
 // Correct order: Create → Attach → SetRawTerminal → Start → Resize → pipe I/O
-func (e *Environment) Shell(ctx context.Context, projectPath string) error {
+func (x *OperationExecutor) Shell(ctx context.Context, projectPath string) error {
+	e := x.env
 	log.Infof("Opening shell in Kong %s (plugin mounted at /custom-plugin)", e.kv.Version)
 	log.Infof("Type 'exit' to leave")
 	if err := e.validateCustomCACert(); err != nil {
 		return err
 	}
-	if err := e.ensureAssetsVolume(ctx); err != nil {
+	if err := e.Volumes().ensureAssetsVolume(ctx); err != nil {
 		return err
 	}
-	if err := e.prepareRuntimeVolume(ctx); err != nil {
+	if err := e.Volumes().prepareRuntimeVolume(ctx); err != nil {
 		return fmt.Errorf("runtime volume: %w", err)
 	}
 	runtimeSpec, err := e.ResolveRuntimeSpec(projectPath, false, nil)
@@ -209,8 +211,9 @@ func (e *Environment) Shell(ctx context.Context, projectPath string) error {
 
 // TailFile reads or follows a file through a short-lived Kong helper container
 // so it can see the same runtime volume used by run/shell.
-func (e *Environment) TailFile(ctx context.Context, projectPath, filePath string, tail int, follow bool) (string, error) {
-	if err := e.prepareRuntimeVolume(ctx); err != nil {
+func (x *OperationExecutor) TailFile(ctx context.Context, projectPath, filePath string, tail int, follow bool) (string, error) {
+	e := x.env
+	if err := e.Volumes().prepareRuntimeVolume(ctx); err != nil {
 		return "", fmt.Errorf("runtime volume: %w", err)
 	}
 
@@ -226,7 +229,7 @@ func (e *Environment) TailFile(ctx context.Context, projectPath, filePath string
 
 	containerName := fmt.Sprintf("%s-tail", e.ns.Base)
 	e.removeContainer(ctx, containerName) //nolint:errcheck
-	if err := e.ensureAssetsVolume(ctx); err != nil {
+	if err := e.Volumes().ensureAssetsVolume(ctx); err != nil {
 		return "", err
 	}
 	runtimeSpec, err := e.ResolveRuntimeSpec(projectPath, true, nil)
@@ -324,7 +327,8 @@ func (e *Environment) TailFile(ctx context.Context, projectPath, filePath string
 }
 
 // FetchLogs returns the last n lines of logs from a container.
-func (e *Environment) FetchLogs(containerName string, tail int, follow bool) (string, error) {
+func (x *OperationExecutor) FetchLogs(containerName string, tail int, follow bool) (string, error) {
+	e := x.env
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 

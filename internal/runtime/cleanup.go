@@ -64,7 +64,8 @@ func (e *Environment) removeNamespaceContainers(ctx context.Context) ([]string, 
 	return removed, nil
 }
 
-func (e *Environment) removeNamespaceVolumes(ctx context.Context) ([]string, error) {
+func (x *VolumeExecutor) RemoveNamespaceVolumes(ctx context.Context) ([]string, error) {
+	e := x.env
 	volumes, err := e.cli.VolumeList(ctx, dockervolume.ListOptions{})
 	if err != nil {
 		return nil, err
