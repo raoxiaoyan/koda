@@ -11,8 +11,8 @@ import (
 	"github.com/docker/docker/api/types/mount"
 
 	"github.com/kong/koda/internal/builder"
-	"github.com/kong/koda/internal/cacert"
 	"github.com/kong/koda/internal/log"
+	"github.com/kong/koda/internal/trust"
 )
 
 // ensureDockerfile finds the version-specific Dockerfile or exports the embedded one.
@@ -154,15 +154,15 @@ func (e *Environment) kongMounts(projectPath string, pluginReadOnly bool) []moun
 	}
 
 	// Mount custom CA certificate if provided.
-	resolvedCACert, err := e.resolveCustomCACert()
+	trustResolution, err := e.resolveTrust()
 	if err != nil {
 		log.Warnf("Skipping custom CA certificate mount: %v", err)
-	} else if resolvedCACert != nil {
-		log.Debugf("Mounting custom CA certificate %s", resolvedCACert.HostPath)
+	} else if trustResolution != nil && trustResolution.Enabled {
+		log.Debugf("Mounting custom CA certificate %s", trustResolution.Runtime.Source)
 		mounts = append(mounts, mount.Mount{
 			Type:     mount.TypeBind,
-			Source:   resolvedCACert.HostPath,
-			Target:   cacert.RuntimeMountPath,
+			Source:   trustResolution.Runtime.Source,
+			Target:   trustResolution.Runtime.Target,
 			ReadOnly: true,
 		})
 	}
@@ -252,9 +252,14 @@ func (e *Environment) buildKongEnv(sidecarEnv map[string]string) []string {
 	}
 
 	// Custom CA certificate: set environment variables to point to mounted certificate
-	if e.cfg.Runtime.CustomCACert != "" {
-		cacert.ApplyRuntimeEnv(env)
-		log.Debugf("Custom CA certificate configured at %s", cacert.RuntimeMountPath)
+	trustResolution, err := e.resolveTrust()
+	if err != nil {
+		log.Warnf("Skipping custom CA environment variables: %v", err)
+	} else if trustResolution != nil && trustResolution.Enabled {
+		for k, v := range trustResolution.Runtime.Env {
+			env[k] = v
+		}
+		log.Debugf("Custom CA certificate configured at %s", trustResolution.Runtime.Target)
 	}
 
 	result := make([]string, 0, len(env))
@@ -265,34 +270,36 @@ func (e *Environment) buildKongEnv(sidecarEnv map[string]string) []string {
 }
 
 func (e *Environment) validateCustomCACert() error {
-	if _, err := e.resolveCustomCACert(); err != nil {
-		return fmt.Errorf("custom CA certificate: %w", err)
+	if _, err := e.resolveTrust(); err != nil {
+		return err
 	}
 	return nil
 }
 
-func (e *Environment) resolveCustomCACert() (*cacert.Resolved, error) {
+func (e *Environment) resolveTrust() (*trust.Resolution, error) {
 	if e.cfg == nil {
-		e.customCACert = nil
-		return nil, nil
+		e.trust = nil
+		return &trust.Resolution{}, nil
 	}
-	if strings.TrimSpace(e.cfg.Runtime.CustomCACert) == "" {
-		e.customCACert = nil
-		return nil, nil
+	path := strings.TrimSpace(e.cfg.Runtime.CustomCACert)
+	if path == "" {
+		e.trust = nil
+		return &trust.Resolution{}, nil
 	}
-	if e.customCACert != nil && e.customCACert.HostPath == e.cfg.Runtime.CustomCACert {
-		return e.customCACert, nil
+	if e.trust != nil && e.trust.ResolvedPath == path {
+		return e.trust, nil
 	}
 
-	resolved, err := cacert.ResolveOptional(e.cfg.Runtime.CustomCACert)
+	resolved, err := trust.ResolveOptional(path)
 	if err != nil {
 		return nil, err
 	}
-	e.customCACert = resolved
-	if resolved != nil {
-		e.cfg.Runtime.CustomCACert = resolved.HostPath
-	}
+	e.trust = resolved
 	return resolved, nil
+}
+
+func (e *Environment) TrustResolution() (*trust.Resolution, error) {
+	return e.resolveTrust()
 }
 
 func (e *Environment) checkDeprecatedEnv() {
@@ -337,4 +344,3 @@ func (e *Environment) checkEEPrereqs() error {
 	}
 	return nil
 }
-

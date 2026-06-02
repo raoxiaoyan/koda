@@ -167,7 +167,12 @@ Examples:
 				}
 			}
 
-			if err := builder.BuildTestImage(ctx, e.cli, baseImg, testImg, resolvedDockerfilePath, e.cfg.Runtime.CustomCACert, effectiveNoCache); err != nil {
+			trustResolution, err := runtimeEnv.TrustResolution()
+			if err != nil {
+				return err
+			}
+
+			if err := builder.BuildTestImageWithTrust(ctx, e.cli, baseImg, testImg, resolvedDockerfilePath, trustResolution, effectiveNoCache); err != nil {
 				log.ClassifyError(err)
 				return err
 			}

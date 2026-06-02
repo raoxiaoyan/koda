@@ -8,9 +8,9 @@ import (
 	dockerclient "github.com/docker/docker/client"
 
 	"github.com/kong/koda/internal/builder"
-	"github.com/kong/koda/internal/cacert"
 	"github.com/kong/koda/internal/config"
 	"github.com/kong/koda/internal/log"
+	"github.com/kong/koda/internal/trust"
 	"github.com/kong/koda/internal/versions"
 )
 
@@ -31,7 +31,7 @@ type Environment struct {
 
 	testImageRef string
 	assetsDir    string // host directory materialized by internal/assets, mounted at /kong
-	customCACert *cacert.Resolved
+	trust        *trust.Resolution
 
 	// revisionLabelFn reads org.opencontainers.image.revision from an image.
 	// Defaults to imageRevisionLabel; overridable in tests to avoid Docker calls.

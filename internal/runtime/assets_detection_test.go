@@ -61,7 +61,7 @@ func mustNotAutoPinFn(t *testing.T) func(context.Context, *dockerclient.Client, 
 // downgraded to snapshot mode because auto-pin fired unconditionally.
 func TestBuildLocalProviderDevAliasLiveModeSkipsAutoPinOSS(t *testing.T) {
 	env := newBuildLocalEnv(t, versions.DevelopmentVersionAlias, "oss", mustNotAutoPinFn(t))
-	p, err := env.buildLocalProvider(context.Background(), nil, assets.ModeLive, "/tmp/kong")
+	p, err := env.buildLocalProvider(nil, assets.Resolution{Mode: assets.ModeLive, Path: "/tmp/kong"})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -74,7 +74,7 @@ func TestBuildLocalProviderDevAliasLiveModeSkipsAutoPinOSS(t *testing.T) {
 // counterpart: --kong-version dev-ee --assets local --assets-path ../kong-ee.
 func TestBuildLocalProviderDevEEAliasLiveModeSkipsAutoPinEE(t *testing.T) {
 	env := newBuildLocalEnv(t, versions.DevelopmentEEVersionAlias, "enterprise", mustNotAutoPinFn(t))
-	p, err := env.buildLocalProvider(context.Background(), nil, assets.ModeLive, "/tmp/kong-ee")
+	p, err := env.buildLocalProvider(nil, assets.Resolution{Mode: assets.ModeLive, Path: "/tmp/kong-ee"})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

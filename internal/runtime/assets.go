@@ -18,16 +18,6 @@ import (
 // assets for dev / dev-ee when the user has not set one explicitly.
 const developmentRevisionLabel = "org.opencontainers.image.revision"
 
-// resolution captures the decisions detectAssetsSource has made for one
-// invocation. It exists so the resolver can stay pure (no side effects on
-// cfg) and the caller can log a single coherent line.
-type resolution struct {
-	source   assets.Source
-	mode     assets.LocalMode // meaningful only when source == SourceLocal
-	autoPath string           // sibling checkout discovered by auto-detection
-	reason   string           // free-form, logged at Info level
-}
-
 // resolveAssetsProvider picks the right Provider based on the gateway version
 // and assets configuration.
 //
@@ -47,43 +37,34 @@ type resolution struct {
 // The chosen source/mode is logged so users can verify which path koda picked
 // without needing --verbose.
 func (e *Environment) resolveAssetsProvider(ctx context.Context, cache *assets.Cache) (assets.Provider, error) {
-	cfg := e.cfg.Assets
-	if err := config.ValidateAssetsSource(cfg.Source); err != nil {
-		return nil, err
-	}
-	explicit := strings.ToLower(strings.TrimSpace(cfg.Source))
 	kongVersion := e.kv.AssetsRelease()
 
-	res := e.detectAssetsSource(explicit)
-	if res.reason != "" {
-		log.Infof("assets source: %s%s (%s)", res.source, formatModeSuffix(res), res.reason)
+	res, err := e.ResolveAssets(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if res.Reason != "" {
+		log.Infof("assets source: %s%s (%s)", res.Source, formatModeSuffix(res), res.Reason)
 	}
 
-	// Auto-detection may discover a path the user didn't write in koda.yaml.
-	// Prefer the explicit value when set, fall back to the detected one.
-	repoPath := strings.TrimSpace(cfg.Path)
-	if repoPath == "" {
-		repoPath = res.autoPath
-	}
-
-	switch res.source {
+	switch res.Source {
 	case assets.SourceRegistry:
 		return assets.NewRegistryProvider(e.cli, cache, kongVersion, ""), nil
 	case assets.SourcePongo:
-		return assets.NewPongoProvider(cache, kongVersion, cfg.Ref), nil
+		return assets.NewPongoProvider(cache, kongVersion, res.Ref), nil
 	case assets.SourceLocal:
-		return e.buildLocalProvider(ctx, cache, res.mode, repoPath)
+		return e.buildLocalProvider(cache, res)
 	}
-	return nil, fmt.Errorf("unknown assets source %q (want one of: %s)", cfg.Source, sourceList())
+	return nil, fmt.Errorf("unknown assets source %q (want one of: %s)", e.cfg.Assets.Source, sourceList())
 }
 
 // formatModeSuffix renders ":<mode>" for local sources so the log line is
 // unambiguous. Non-local sources return "".
-func formatModeSuffix(r resolution) string {
-	if r.source != assets.SourceLocal {
+func formatModeSuffix(r assets.Resolution) string {
+	if r.Source != assets.SourceLocal {
 		return ""
 	}
-	return ":" + r.mode.String()
+	return ":" + r.Mode.String()
 }
 
 func sourceList() string {
@@ -94,19 +75,39 @@ func sourceList() string {
 	return strings.Join(out, ", ")
 }
 
-// detectAssetsSource delegates to assets.DetectSource, adapting the result to
-// the internal resolution type. It is deliberately pure (never mutates e.cfg).
-func (e *Environment) detectAssetsSource(explicit string) resolution {
-	res := assets.DetectSource(assets.DetectInput{
+func (e *Environment) ResolveAssets(ctx context.Context) (assets.Resolution, error) {
+	cfg := e.cfg.Assets
+	if err := config.ValidateAssetsSource(cfg.Source); err != nil {
+		return assets.Resolution{}, err
+	}
+	explicit := strings.ToLower(strings.TrimSpace(cfg.Source))
+	devRevision := ""
+	detected := assets.DetectSource(assets.DetectInput{
 		Source:      explicit,
-		Ref:         strings.TrimSpace(e.cfg.Assets.Ref),
-		Path:        strings.TrimSpace(e.cfg.Assets.Path),
+		Ref:         strings.TrimSpace(cfg.Ref),
+		Path:        strings.TrimSpace(cfg.Path),
 		IsDevEE:     e.kv.Version == "dev-ee",
 		IsDevAlias:  e.kv.IsDevelopmentAlias(),
 		Edition:     currentEdition(e),
 		ProjectPath: e.project,
 	})
-	return resolution{source: res.Source, mode: res.Mode, autoPath: res.AutoPath, reason: res.Reason}
+	if detected.Source == assets.SourceLocal && strings.TrimSpace(cfg.Ref) == "" && e.kv.IsDevelopmentAlias() && detected.Mode != assets.ModeLive {
+		rev, err := e.revisionLabelFn(ctx, e.cli, e.baseImage())
+		if err != nil {
+			return assets.Resolution{}, fmt.Errorf("auto-resolving assets ref from %s: %w", e.baseImage(), err)
+		}
+		devRevision = rev
+	}
+	return assets.Resolve(assets.ResolveInput{
+		Source:                   explicit,
+		Ref:                      cfg.Ref,
+		Path:                     cfg.Path,
+		IsDevEE:                  e.kv.Version == "dev-ee",
+		IsDevAlias:               e.kv.IsDevelopmentAlias(),
+		Edition:                  currentEdition(e),
+		ProjectPath:              e.project,
+		DevelopmentImageRevision: devRevision,
+	}), nil
 }
 
 // currentEdition is shorthand: enterprise iff cfg.Gateway.Edition is the
@@ -118,40 +119,23 @@ func currentEdition(e *Environment) assets.Edition {
 	return assets.EditionOSS
 }
 
-func (e *Environment) buildLocalProvider(ctx context.Context, cache *assets.Cache, mode assets.LocalMode, repoPath string) (assets.Provider, error) {
-	cfg := e.cfg.Assets
-	ref := strings.TrimSpace(cfg.Ref)
-
-	// Auto-pin the ref portion from the dev image's revision label when the user hasn't
-	// set one explicitly. This keeps spec helpers in lock-step with the
-	// binary that ships in the base image.
-	// Skip when mode is already live: the caller explicitly chose an unpinned
-	// worktree and silently downgrading to snapshot would defeat that intent.
-	if ref == "" && e.kv.IsDevelopmentAlias() && mode != assets.ModeLive {
-		rev, err := e.revisionLabelFn(ctx, e.cli, e.baseImage())
-		if err != nil {
-			return nil, fmt.Errorf("auto-resolving assets ref from %s: %w", e.baseImage(), err)
-		}
-		ref = rev
-		mode = assets.ModeSnapshot
-	}
-
-	switch mode {
+func (e *Environment) buildLocalProvider(cache *assets.Cache, resolved assets.Resolution) (assets.Provider, error) {
+	switch resolved.Mode {
 	case assets.ModeSnapshot:
-		if ref == "" {
+		if resolved.Ref == "" {
 			return nil, fmt.Errorf("local snapshot mode requires a pinned ref in koda.yaml assets or --assets")
 		}
-		if repoPath == "" {
+		if resolved.Path == "" {
 			return nil, fmt.Errorf("local snapshot mode requires assets_path " +
 				"(set --assets-path or KODA_KONG[_EE]_SOURCE_DIR)")
 		}
 	case assets.ModeLive:
-		if repoPath == "" {
+		if resolved.Path == "" {
 			return nil, fmt.Errorf("local live mode requires assets_path " +
 				"(set --assets-path or KODA_KONG[_EE]_SOURCE_DIR)")
 		}
 	case assets.ModeRemote:
-		if ref == "" {
+		if resolved.Ref == "" {
 			return nil, fmt.Errorf("local remote mode requires a pinned ref in koda.yaml assets or --assets")
 		}
 		if currentEdition(e) == assets.EditionEnterprise {
@@ -160,7 +144,7 @@ func (e *Environment) buildLocalProvider(ctx context.Context, cache *assets.Cach
 		}
 	}
 
-	return assets.NewLocalProvider(cache, e.kv.AssetsRelease(), currentEdition(e), mode, ref, repoPath), nil
+	return assets.NewLocalProvider(cache, e.kv.AssetsRelease(), currentEdition(e), resolved.Mode, resolved.Ref, resolved.Path), nil
 }
 
 // imageRevisionLabel reads `org.opencontainers.image.revision` off an image.
@@ -227,13 +211,17 @@ func (e *Environment) EnsureTestImage(ctx context.Context) (string, error) {
 	if e.cfg.Gateway.Image == "" && !e.kv.HasImageForEdition(e.cfg.Gateway.Edition) {
 		return "", fmt.Errorf("no %s image configured for Kong %s", e.cfg.Gateway.Edition, e.kv.Version)
 	}
+	trustResolution, err := e.resolveTrust()
+	if err != nil {
+		return "", err
+	}
 
 	log.Step("Test image %s not found — building once (use 'koda build' to do this explicitly)", testImg)
 	if err := e.pullImage(ctx, baseImg); err != nil {
 		return "", fmt.Errorf("pulling base image %s: %w", baseImg, err)
 	}
 	dockerfilePath := e.ensureDockerfile(false)
-	if err := builder.EnsureTestImage(ctx, e.cli, baseImg, testImg, dockerfilePath, e.cfg.Runtime.CustomCACert); err != nil {
+	if err := builder.EnsureTestImageWithTrust(ctx, e.cli, baseImg, testImg, dockerfilePath, trustResolution); err != nil {
 		return "", fmt.Errorf("building test image: %w", err)
 	}
 	return testImg, nil

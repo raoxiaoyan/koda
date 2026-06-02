@@ -9,10 +9,10 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/kong/koda/internal/assets"
-	"github.com/kong/koda/internal/cacert"
 	"github.com/kong/koda/internal/config"
 	"github.com/kong/koda/internal/log"
 	"github.com/kong/koda/internal/runtime"
+	"github.com/kong/koda/internal/trust"
 	"github.com/kong/koda/internal/versions"
 )
 
@@ -182,15 +182,15 @@ func newDoctorCmd() *cobra.Command {
 			if setupErr == nil {
 				if strings.TrimSpace(e.cfg.Runtime.CustomCACert) == "" {
 					log.Info("Custom CA certificate not configured")
-				} else if resolvedCACert, err := cacert.ResolveOptional(e.cfg.Runtime.CustomCACert); err != nil {
+				} else if resolvedTrust, err := trust.ResolveOptional(e.cfg.Runtime.CustomCACert); err != nil {
 					log.Error("Custom CA certificate invalid", "err", err)
 					allOK = false
 				} else {
-					fingerprint := resolvedCACert.SHA256
+					fingerprint := resolvedTrust.SHA256
 					if len(fingerprint) > 12 {
 						fingerprint = fingerprint[:12]
 					}
-					log.Success("Custom CA certificate valid", "path", resolvedCACert.HostPath, "sha256", fingerprint)
+					log.Success("Custom CA certificate valid", "path", resolvedTrust.ResolvedPath, "sha256", fingerprint)
 				}
 			}
 
@@ -202,34 +202,25 @@ func newDoctorCmd() *cobra.Command {
 					log.Error("Could not resolve Kong version", "err", resolvedErr)
 					allOK = false
 				} else {
-					edition := assets.EditionOSS
-					if strings.EqualFold(strings.TrimSpace(e.cfg.Gateway.Edition), "enterprise") {
-						edition = assets.EditionEnterprise
-					}
-					det := assets.DetectSource(assets.DetectInput{
-						Source:      strings.ToLower(strings.TrimSpace(e.cfg.Assets.Source)),
-						Ref:         strings.TrimSpace(e.cfg.Assets.Ref),
-						Path:        strings.TrimSpace(e.cfg.Assets.Path),
-						IsDevEE:     resolvedKV.Version == versions.DevelopmentEEVersionAlias,
-						IsDevAlias:  resolvedKV.IsDevelopmentAlias(),
-						Edition:     edition,
-						ProjectPath: e.projectPath,
-					})
-					sourceSuffix := ""
-					if det.Source == assets.SourceLocal {
-						sourceSuffix = ":" + det.Mode.String()
-					}
-					log.Info("Assets source", "source", string(det.Source)+sourceSuffix, "reason", det.Reason)
-
 					runtimeEnv, envErr := e.makeEnv(resolvedKV)
 					if envErr != nil {
 						log.Error("Could not prepare runtime environment", "err", envErr)
 						allOK = false
-					} else if err := validateAssetsForBuild(context.Background(), runtimeEnv); err != nil {
+					} else if assetsResolution, err := runtimeEnv.ResolveAssets(context.Background()); err != nil {
 						log.Error("Configured test assets invalid", "err", err)
 						allOK = false
 					} else {
-						log.Success("Configured test assets validated")
+						sourceSuffix := ""
+						if assetsResolution.Source == assets.SourceLocal {
+							sourceSuffix = ":" + assetsResolution.Mode.String()
+						}
+						log.Info("Assets source", "source", string(assetsResolution.Source)+sourceSuffix, "reason", assetsResolution.Reason)
+						if err := validateAssetsForBuild(context.Background(), runtimeEnv); err != nil {
+							log.Error("Configured test assets invalid", "err", err)
+							allOK = false
+						} else {
+							log.Success("Configured test assets validated")
+						}
 					}
 				}
 			}

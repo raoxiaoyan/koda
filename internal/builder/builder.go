@@ -27,6 +27,7 @@ import (
 	"github.com/kong/koda/internal/buildinfo"
 	"github.com/kong/koda/internal/cacert"
 	"github.com/kong/koda/internal/log"
+	"github.com/kong/koda/internal/trust"
 )
 
 // dockerfile is embedded at compile time from Dockerfile.test so the build
@@ -121,11 +122,15 @@ func ImageExists(ctx context.Context, cli *dockerclient.Client, imageRef string)
 // EnsureTestImage builds the test image if it is not already cached locally.
 // dockerfilePath: "" means use the embedded Dockerfile.
 func EnsureTestImage(ctx context.Context, cli *dockerclient.Client, baseImage, testImage, dockerfilePath, customCACert string) error {
-	resolvedCACert, err := cacert.ResolveOptional(customCACert)
+	trustResolution, err := trust.ResolveOptional(customCACert)
 	if err != nil {
 		return err
 	}
+	return EnsureTestImageWithTrust(ctx, cli, baseImage, testImage, dockerfilePath, trustResolution)
+}
 
+func EnsureTestImageWithTrust(ctx context.Context, cli *dockerclient.Client, baseImage, testImage, dockerfilePath string, trustResolution *trust.Resolution) error {
+	resolvedCACert := resolvedCACertFromTrust(trustResolution)
 	if ImageExists(ctx, cli, testImage) {
 		matches, err := imageMatchesCustomCACert(ctx, cli, testImage, resolvedCACert)
 		if err == nil && matches {
@@ -146,11 +151,15 @@ func EnsureTestImage(ctx context.Context, cli *dockerclient.Client, baseImage, t
 
 // BuildTestImage forces a (re)build of the test image. Called by `koda build`.
 func BuildTestImage(ctx context.Context, cli *dockerclient.Client, baseImage, testImage, dockerfilePath, customCACert string, noCache bool) error {
-	resolvedCACert, err := cacert.ResolveOptional(customCACert)
+	trustResolution, err := trust.ResolveOptional(customCACert)
 	if err != nil {
 		return err
 	}
-	return buildImage(ctx, cli, baseImage, testImage, dockerfilePath, resolvedCACert, noCache)
+	return BuildTestImageWithTrust(ctx, cli, baseImage, testImage, dockerfilePath, trustResolution, noCache)
+}
+
+func BuildTestImageWithTrust(ctx context.Context, cli *dockerclient.Client, baseImage, testImage, dockerfilePath string, trustResolution *trust.Resolution, noCache bool) error {
+	return buildImage(ctx, cli, baseImage, testImage, dockerfilePath, resolvedCACertFromTrust(trustResolution), noCache)
 }
 
 // ResolveImageVersion executes `kong version` inside the image and returns the
@@ -386,6 +395,13 @@ func imageMatchesCustomCACertLabel(labels map[string]string, customCACert *cacer
 		return desiredSHA == ""
 	}
 	return labels[cacert.ImageLabelSHA256] == desiredSHA
+}
+
+func resolvedCACertFromTrust(trustResolution *trust.Resolution) *cacert.Resolved {
+	if trustResolution == nil {
+		return nil
+	}
+	return trustResolution.ResolvedCACert()
 }
 
 func legacyEnsureCustomCACertDockerfile(df []byte) []byte {
