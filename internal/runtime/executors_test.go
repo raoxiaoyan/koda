@@ -5,20 +5,20 @@ import "testing"
 func TestExecutorAccessorsWrapEnvironment(t *testing.T) {
 	env := &Environment{ns: Namespace{Base: "koda-test"}}
 
-	if env.Networks().env != env {
-		t.Fatal("networks accessor should retain the environment")
+	if env.Networks().ns != env.ns {
+		t.Fatal("networks accessor should retain the namespace")
 	}
-	if env.Volumes().env != env {
-		t.Fatal("volumes accessor should retain the environment")
+	if env.Volumes().ns != env.ns {
+		t.Fatal("volumes accessor should retain the namespace")
 	}
-	if env.Services().env != env {
-		t.Fatal("services accessor should retain the environment")
+	if env.Services().ns != env.ns {
+		t.Fatal("services accessor should retain the namespace")
 	}
-	if env.Images().env != env {
-		t.Fatal("images accessor should retain the environment")
+	if env.Images().cli != env.cli {
+		t.Fatal("images accessor should retain the docker client")
 	}
-	if env.Operations().env != env {
-		t.Fatal("operations accessor should retain the environment")
+	if env.Operations().ns != env.ns {
+		t.Fatal("operations accessor should retain the namespace")
 	}
 }
 

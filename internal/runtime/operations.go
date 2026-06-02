@@ -23,19 +23,20 @@ import (
 // ── Test execution ────────────────────────────────────────────────────────────
 
 // RunTests executes busted inside the Kong test container.
-func (x *OperationExecutor) RunTests(ctx context.Context, projectPath string, bustedArgs []string) error {
-	e := x.env
-	e.checkDeprecatedEnv()
-	if err := e.validateCustomCACert(); err != nil {
+func (x *OperationExecutor) RunTests(ctx context.Context, runtimeSpec RuntimeSpec, bustedArgs []string) error {
+	warnDeprecatedEnv(x.kv, x.cfg)
+	if err := validateCustomCACertConfig(x.cfg); err != nil {
 		return err
 	}
-	if err := e.Volumes().ensureAssetsVolume(ctx); err != nil {
+	volumes := x.volumes
+	if err := volumes.ensureAssetsVolume(ctx); err != nil {
 		return err
 	}
-	if err := e.Volumes().clearRuntimeVolume(ctx); err != nil {
+	if err := volumes.clearRuntimeVolumeSpec(ctx, runtimeSpec); err != nil {
 		return fmt.Errorf("resetting Kong runtime volume: %w", err)
 	}
-	specDir := e.cfg.Test.SpecDir
+	projectPath := runtimeSpec.ProjectRoot
+	specDir := x.cfg.Test.SpecDir
 	if specDir == "" {
 		specDir = "spec"
 	}
@@ -65,34 +66,29 @@ func (x *OperationExecutor) RunTests(ctx context.Context, projectPath string, bu
 
 	cmd := []string{"bash", "-c", setupTestConf + " && cd /kong && bin/busted " + shellJoinArgs(testArgs)}
 
-	log.Info("Running tests", "kong", e.kv.Version)
+	log.Info("Running tests", "kong", x.kv.Version)
 	log.Debugf("Command: %s", strings.Join(cmd, " "))
 
-	runtimeSpec, err := e.ResolveRuntimeSpec(projectPath, true, nil)
-	if err != nil {
-		return err
-	}
-
-	containerName := e.ns.ContainerName("test-run")
-	e.removeContainer(ctx, containerName) //nolint:errcheck
-	resp, err := e.cli.ContainerCreate(ctx, &container.Config{
+	containerName := x.ns.ContainerName("test-run")
+	removeContainer(ctx, x.cli, containerName) //nolint:errcheck
+	resp, err := x.cli.ContainerCreate(ctx, &container.Config{
 		Image: runtimeSpec.KongImage,
 		Cmd:   cmd,
 		Env:   runtimeSpec.KongEnv,
 	}, &container.HostConfig{
 		Mounts:      runtimeSpec.Mounts,
-		NetworkMode: container.NetworkMode(e.ns.NetworkName()),
+		NetworkMode: container.NetworkMode(x.ns.NetworkName()),
 	}, &dockernetwork.NetworkingConfig{
 		EndpointsConfig: map[string]*dockernetwork.EndpointSettings{
-			e.ns.NetworkName(): {},
+			x.ns.NetworkName(): {},
 		},
 	}, nil, containerName)
 	if err != nil {
 		return fmt.Errorf("creating test container: %w", err)
 	}
-	defer e.cli.ContainerRemove(context.Background(), resp.ID, container.RemoveOptions{Force: true}) //nolint:errcheck
+	defer x.cli.ContainerRemove(context.Background(), resp.ID, container.RemoveOptions{Force: true}) //nolint:errcheck
 
-	out, err := e.cli.ContainerAttach(ctx, resp.ID, container.AttachOptions{
+	out, err := x.cli.ContainerAttach(ctx, resp.ID, container.AttachOptions{
 		Stream: true, Stdout: true, Stderr: true,
 	})
 	if err != nil {
@@ -100,7 +96,7 @@ func (x *OperationExecutor) RunTests(ctx context.Context, projectPath string, bu
 	}
 	defer out.Close()
 
-	if err := e.cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
+	if err := x.cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
 		return fmt.Errorf("starting test container: %w", err)
 	}
 
@@ -108,7 +104,7 @@ func (x *OperationExecutor) RunTests(ctx context.Context, projectPath string, bu
 		return fmt.Errorf("streaming test output: %w", err)
 	}
 
-	statusCh, errCh := e.cli.ContainerWait(ctx, resp.ID, container.WaitConditionNotRunning)
+	statusCh, errCh := x.cli.ContainerWait(ctx, resp.ID, container.WaitConditionNotRunning)
 	select {
 	case err := <-errCh:
 		if err != nil {
@@ -127,25 +123,21 @@ func (x *OperationExecutor) RunTests(ctx context.Context, projectPath string, bu
 
 // Shell opens an interactive bash shell with TTY support.
 // Correct order: Create → Attach → SetRawTerminal → Start → Resize → pipe I/O
-func (x *OperationExecutor) Shell(ctx context.Context, projectPath string) error {
-	e := x.env
-	log.Infof("Opening shell in Kong %s (plugin mounted at /custom-plugin)", e.kv.Version)
+func (x *OperationExecutor) Shell(ctx context.Context, runtimeSpec RuntimeSpec) error {
+	log.Infof("Opening shell in Kong %s (plugin mounted at /custom-plugin)", x.kv.Version)
 	log.Infof("Type 'exit' to leave")
-	if err := e.validateCustomCACert(); err != nil {
+	if err := validateCustomCACertConfig(x.cfg); err != nil {
 		return err
 	}
-	if err := e.Volumes().ensureAssetsVolume(ctx); err != nil {
+	volumes := x.volumes
+	if err := volumes.ensureAssetsVolume(ctx); err != nil {
 		return err
 	}
-	if err := e.Volumes().prepareRuntimeVolume(ctx); err != nil {
+	if err := volumes.prepareRuntimeVolumeSpec(ctx, runtimeSpec); err != nil {
 		return fmt.Errorf("runtime volume: %w", err)
 	}
-	runtimeSpec, err := e.ResolveRuntimeSpec(projectPath, false, nil)
-	if err != nil {
-		return err
-	}
 
-	resp, err := e.cli.ContainerCreate(ctx, &container.Config{
+	resp, err := x.cli.ContainerCreate(ctx, &container.Config{
 		Image:        runtimeSpec.KongImage,
 		Cmd:          []string{"/bin/bash"},
 		Env:          runtimeSpec.KongEnv,
@@ -157,15 +149,15 @@ func (x *OperationExecutor) Shell(ctx context.Context, projectPath string) error
 		AttachStderr: true,
 	}, &container.HostConfig{
 		Mounts:      runtimeSpec.Mounts,
-		NetworkMode: container.NetworkMode(e.ns.NetworkName()),
-	}, nil, nil, e.ns.ContainerName("shell"))
+		NetworkMode: container.NetworkMode(x.ns.NetworkName()),
+	}, nil, nil, x.ns.ContainerName("shell"))
 	if err != nil {
 		return fmt.Errorf("creating shell container: %w", err)
 	}
-	defer e.cli.ContainerRemove(context.Background(), resp.ID, container.RemoveOptions{Force: true}) //nolint:errcheck
+	defer x.cli.ContainerRemove(context.Background(), resp.ID, container.RemoveOptions{Force: true}) //nolint:errcheck
 
 	// Attach BEFORE start — avoids losing early output
-	hjResp, err := e.cli.ContainerAttach(ctx, resp.ID, container.AttachOptions{
+	hjResp, err := x.cli.ContainerAttach(ctx, resp.ID, container.AttachOptions{
 		Stream: true, Stdin: true, Stdout: true, Stderr: true,
 	})
 	if err != nil {
@@ -182,13 +174,13 @@ func (x *OperationExecutor) Shell(ctx context.Context, projectPath string) error
 		}
 	}
 
-	if err := e.cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
+	if err := x.cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
 		return fmt.Errorf("starting shell: %w", err)
 	}
 
 	// Sync TTY size
 	if ws, err := term.GetWinsize(inFd); err == nil {
-		e.cli.ContainerResize(ctx, resp.ID, container.ResizeOptions{ //nolint:errcheck
+		x.cli.ContainerResize(ctx, resp.ID, container.ResizeOptions{ //nolint:errcheck
 			Width: uint(ws.Width), Height: uint(ws.Height),
 		})
 	}
@@ -201,7 +193,7 @@ func (x *OperationExecutor) Shell(ctx context.Context, projectPath string) error
 	}()
 	go func() {
 		io.Copy(hjResp.Conn, os.Stdin)                                              //nolint:errcheck
-		e.cli.ContainerStop(context.Background(), resp.ID, container.StopOptions{}) //nolint:errcheck
+		x.cli.ContainerStop(context.Background(), resp.ID, container.StopOptions{}) //nolint:errcheck
 	}()
 	<-done
 	return nil
@@ -211,9 +203,9 @@ func (x *OperationExecutor) Shell(ctx context.Context, projectPath string) error
 
 // TailFile reads or follows a file through a short-lived Kong helper container
 // so it can see the same runtime volume used by run/shell.
-func (x *OperationExecutor) TailFile(ctx context.Context, projectPath, filePath string, tail int, follow bool) (string, error) {
-	e := x.env
-	if err := e.Volumes().prepareRuntimeVolume(ctx); err != nil {
+func (x *OperationExecutor) TailFile(ctx context.Context, runtimeSpec RuntimeSpec, filePath string, tail int, follow bool) (string, error) {
+	volumes := x.volumes
+	if err := volumes.prepareRuntimeVolumeSpec(ctx, runtimeSpec); err != nil {
 		return "", fmt.Errorf("runtime volume: %w", err)
 	}
 
@@ -227,29 +219,25 @@ func (x *OperationExecutor) TailFile(ctx context.Context, projectPath, filePath 
 		script = fmt.Sprintf(`index=1; while [ $index -le 300 ]; do pattern="$1"; if [ -d "$pattern" ]; then pattern="${pattern%%/}/*"; fi; matches=(); while IFS= read -r match; do matches+=("$match"); done < <(compgen -G "$pattern"); if [ ${#matches[@]} -gt 0 ]; then exec tail -n %s -F -- "${matches[@]}"; fi; index=$((index + 1)); sleep 1; done; echo "tail file did not appear within 5 minutes: $1" >&2; exit 1`, tailArg)
 	}
 
-	containerName := fmt.Sprintf("%s-tail", e.ns.Base)
-	e.removeContainer(ctx, containerName) //nolint:errcheck
-	if err := e.Volumes().ensureAssetsVolume(ctx); err != nil {
+	containerName := fmt.Sprintf("%s-tail", x.ns.Base)
+	removeContainer(ctx, x.cli, containerName) //nolint:errcheck
+	if err := volumes.ensureAssetsVolume(ctx); err != nil {
 		return "", err
 	}
-	runtimeSpec, err := e.ResolveRuntimeSpec(projectPath, true, nil)
-	if err != nil {
-		return "", err
-	}
-	resp, err := e.cli.ContainerCreate(ctx, &container.Config{
+	resp, err := x.cli.ContainerCreate(ctx, &container.Config{
 		Image: runtimeSpec.KongImage,
 		Cmd:   []string{"bash", "-c", script, "koda-tail", filePath},
 		Env:   runtimeSpec.KongEnv,
 	}, &container.HostConfig{
 		Mounts:      runtimeSpec.Mounts,
-		NetworkMode: container.NetworkMode(e.ns.NetworkName()),
+		NetworkMode: container.NetworkMode(x.ns.NetworkName()),
 	}, nil, nil, containerName)
 	if err != nil {
 		return "", fmt.Errorf("creating tail container: %w", err)
 	}
-	defer e.cli.ContainerRemove(context.Background(), resp.ID, container.RemoveOptions{Force: true}) //nolint:errcheck
+	defer x.cli.ContainerRemove(context.Background(), resp.ID, container.RemoveOptions{Force: true}) //nolint:errcheck
 
-	out, err := e.cli.ContainerAttach(ctx, resp.ID, container.AttachOptions{
+	out, err := x.cli.ContainerAttach(ctx, resp.ID, container.AttachOptions{
 		Stream: true, Stdout: true, Stderr: true,
 	})
 	if err != nil {
@@ -257,7 +245,7 @@ func (x *OperationExecutor) TailFile(ctx context.Context, projectPath, filePath 
 	}
 	defer out.Close()
 
-	if err := e.cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
+	if err := x.cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
 		return "", fmt.Errorf("starting tail container: %w", err)
 	}
 
@@ -268,12 +256,12 @@ func (x *OperationExecutor) TailFile(ctx context.Context, projectPath, filePath 
 			copyErrCh <- err
 		}()
 
-		statusCh, errCh := e.cli.ContainerWait(context.Background(), resp.ID, container.WaitConditionNotRunning)
+		statusCh, errCh := x.cli.ContainerWait(context.Background(), resp.ID, container.WaitConditionNotRunning)
 		for {
 			select {
 			case <-ctx.Done():
 				timeout := 1
-				e.cli.ContainerStop(context.Background(), resp.ID, container.StopOptions{Timeout: &timeout}) //nolint:errcheck
+				x.cli.ContainerStop(context.Background(), resp.ID, container.StopOptions{Timeout: &timeout}) //nolint:errcheck
 				out.Close()                                                                                  //nolint:errcheck
 				return "", nil
 			case err := <-copyErrCh:
@@ -308,7 +296,7 @@ func (x *OperationExecutor) TailFile(ctx context.Context, projectPath, filePath 
 		return "", err
 	}
 
-	statusCh, errCh := e.cli.ContainerWait(ctx, resp.ID, container.WaitConditionNotRunning)
+	statusCh, errCh := x.cli.ContainerWait(ctx, resp.ID, container.WaitConditionNotRunning)
 	select {
 	case err := <-errCh:
 		if err != nil {
@@ -328,7 +316,6 @@ func (x *OperationExecutor) TailFile(ctx context.Context, projectPath, filePath 
 
 // FetchLogs returns the last n lines of logs from a container.
 func (x *OperationExecutor) FetchLogs(containerName string, tail int, follow bool) (string, error) {
-	e := x.env
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -337,7 +324,7 @@ func (x *OperationExecutor) FetchLogs(containerName string, tail int, follow boo
 		tailStr = "all"
 	}
 
-	reader, err := e.cli.ContainerLogs(ctx, containerName, container.LogsOptions{
+	reader, err := x.cli.ContainerLogs(ctx, containerName, container.LogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
 		Follow:     follow,

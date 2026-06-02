@@ -13,53 +13,9 @@ import (
 	"github.com/kong/koda/internal/log"
 )
 
-// developmentRevisionLabel is the OCI label on Kong development images carrying
-// the source commit. koda uses it to auto-pin the ref portion of koda.yaml
-// assets for dev / dev-ee when the user has not set one explicitly.
+// developmentRevisionLabel is read from dev/dev-ee images to auto-pin assets refs.
 const developmentRevisionLabel = "org.opencontainers.image.revision"
 
-// resolveAssetsProvider picks the right Provider based on the gateway version
-// and assets configuration.
-//
-// Resolution priority (highest first):
-//
-//  1. cfg.Assets.Source set explicitly (via --assets or koda.yaml assets)
-//     → use it verbatim; for local, pick the mode
-//     from the (path-set, ref-set) matrix.
-//  2. dev / dev-ee aliases → local with ref auto-pinned from the base image's
-//     org.opencontainers.image.revision label (snapshot mode).
-//  3. Auto-detected sibling local checkout (KODA_KONG[_EE]_SOURCE_DIR or
-//     `<project>/../{kong,kong-ee}/.git`) when a normalized ref is already
-//     present on cfg.Assets → local in
-//     snapshot mode against that path.
-//  4. pongo at DefaultPongoRef — the everyday default for released versions.
-//
-// The chosen source/mode is logged so users can verify which path koda picked
-// without needing --verbose.
-func (e *Environment) resolveAssetsProvider(ctx context.Context, cache *assets.Cache) (assets.Provider, error) {
-	kongVersion := e.kv.AssetsRelease()
-
-	res, err := e.ResolveAssets(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if res.Reason != "" {
-		log.Infof("assets source: %s%s (%s)", res.Source, formatModeSuffix(res), res.Reason)
-	}
-
-	switch res.Source {
-	case assets.SourceRegistry:
-		return assets.NewRegistryProvider(e.cli, cache, kongVersion, ""), nil
-	case assets.SourcePongo:
-		return assets.NewPongoProvider(cache, kongVersion, res.Ref), nil
-	case assets.SourceLocal:
-		return e.buildLocalProvider(cache, res)
-	}
-	return nil, fmt.Errorf("unknown assets source %q (want one of: %s)", e.cfg.Assets.Source, sourceList())
-}
-
-// formatModeSuffix renders ":<mode>" for local sources so the log line is
-// unambiguous. Non-local sources return "".
 func formatModeSuffix(r assets.Resolution) string {
 	if r.Source != assets.SourceLocal {
 		return ""
@@ -88,13 +44,14 @@ func (e *Environment) ResolveAssets(ctx context.Context) (assets.Resolution, err
 		Path:        strings.TrimSpace(cfg.Path),
 		IsDevEE:     e.kv.Version == "dev-ee",
 		IsDevAlias:  e.kv.IsDevelopmentAlias(),
-		Edition:     currentEdition(e),
+		Edition:     currentEditionFromConfig(e.cfg),
 		ProjectPath: e.project,
 	})
 	if detected.Source == assets.SourceLocal && strings.TrimSpace(cfg.Ref) == "" && e.kv.IsDevelopmentAlias() && detected.Mode != assets.ModeLive {
-		rev, err := e.revisionLabelFn(ctx, e.cli, e.baseImage())
+		baseImage := resolveBaseImageRef(e.cfg.Gateway.Image, e.kv, e.cfg.Gateway.Edition)
+		rev, err := e.revisionLabelFn(ctx, e.cli, baseImage)
 		if err != nil {
-			return assets.Resolution{}, fmt.Errorf("auto-resolving assets ref from %s: %w", e.baseImage(), err)
+			return assets.Resolution{}, fmt.Errorf("auto-resolving assets ref from %s: %w", baseImage, err)
 		}
 		devRevision = rev
 	}
@@ -104,47 +61,10 @@ func (e *Environment) ResolveAssets(ctx context.Context) (assets.Resolution, err
 		Path:                     cfg.Path,
 		IsDevEE:                  e.kv.Version == "dev-ee",
 		IsDevAlias:               e.kv.IsDevelopmentAlias(),
-		Edition:                  currentEdition(e),
+		Edition:                  currentEditionFromConfig(e.cfg),
 		ProjectPath:              e.project,
 		DevelopmentImageRevision: devRevision,
 	}), nil
-}
-
-// currentEdition is shorthand: enterprise iff cfg.Gateway.Edition is the
-// canonical "enterprise" string. Anything else (including empty) is OSS.
-func currentEdition(e *Environment) assets.Edition {
-	if strings.EqualFold(strings.TrimSpace(e.cfg.Gateway.Edition), "enterprise") {
-		return assets.EditionEnterprise
-	}
-	return assets.EditionOSS
-}
-
-func (e *Environment) buildLocalProvider(cache *assets.Cache, resolved assets.Resolution) (assets.Provider, error) {
-	switch resolved.Mode {
-	case assets.ModeSnapshot:
-		if resolved.Ref == "" {
-			return nil, fmt.Errorf("local snapshot mode requires a pinned ref in koda.yaml assets or --assets")
-		}
-		if resolved.Path == "" {
-			return nil, fmt.Errorf("local snapshot mode requires assets_path " +
-				"(set --assets-path or KODA_KONG[_EE]_SOURCE_DIR)")
-		}
-	case assets.ModeLive:
-		if resolved.Path == "" {
-			return nil, fmt.Errorf("local live mode requires assets_path " +
-				"(set --assets-path or KODA_KONG[_EE]_SOURCE_DIR)")
-		}
-	case assets.ModeRemote:
-		if resolved.Ref == "" {
-			return nil, fmt.Errorf("local remote mode requires a pinned ref in koda.yaml assets or --assets")
-		}
-		if currentEdition(e) == assets.EditionEnterprise {
-			return nil, fmt.Errorf("kong-ee assets require a local checkout " +
-				"(set --assets-path or KODA_KONG_EE_SOURCE_DIR)")
-		}
-	}
-
-	return assets.NewLocalProvider(cache, e.kv.AssetsRelease(), currentEdition(e), resolved.Mode, resolved.Ref, resolved.Path), nil
 }
 
 // imageRevisionLabel reads `org.opencontainers.image.revision` off an image.
@@ -163,59 +83,111 @@ func imageRevisionLabel(ctx context.Context, cli *dockerclient.Client, ref strin
 	return rev, nil
 }
 
-// ensureAssets resolves the asset provider, materializes the cache entry, and
-// caches the host directory on the Environment so subsequent kongMounts() can
-// bind it into /kong.
-func (e *Environment) ensureAssets(ctx context.Context) error {
-	if e.assetsDir != "" {
-		return nil
-	}
-	cache, err := assets.NewCache()
-	if err != nil {
-		return err
-	}
-	provider, err := e.resolveAssetsProvider(ctx, cache)
-	if err != nil {
-		return err
-	}
-	dir, err := provider.Materialize(ctx)
-	if err != nil {
-		return fmt.Errorf("materializing %s: %w", provider.Describe(), err)
-	}
-	e.assetsDir = dir
-	return nil
-}
-
 // EnsureTestImage builds the koda test image when it is not already cached
 // locally. It is a side-effect-free check + build (no postgres, no
 // migrations) used by `koda run` to auto-recover when the user runs tests
 // without an explicit prior `koda build`.
-func (x *ImageExecutor) EnsureTestImage(ctx context.Context) (string, error) {
-	e := x.env
-	if err := e.validateCustomCACert(); err != nil {
-		return "", err
-	}
-
-	imageSpec, err := e.ResolveImageSpec(false)
-	if err != nil {
-		return "", err
-	}
+func (x *ImageExecutor) EnsureTestImage(ctx context.Context, imageSpec builder.ImageSpec) (string, error) {
 	testImg := imageSpec.TestImage
-	if builder.ImageExists(ctx, e.cli, testImg) {
+	if builder.ImageExists(ctx, x.cli, testImg) {
 		return testImg, nil
 	}
 
-	baseImg := imageSpec.BaseImage
-	if e.cfg.Gateway.Image == "" && !e.kv.HasImageForEdition(e.cfg.Gateway.Edition) {
-		return "", fmt.Errorf("no %s image configured for Kong %s", e.cfg.Gateway.Edition, e.kv.Version)
+	baseImg := strings.TrimSpace(imageSpec.BaseImage)
+	if baseImg == "" || baseImg == ":" {
+		return "", fmt.Errorf("no %s image configured for Kong %s", imageSpec.Edition, imageSpec.ResolvedVersion)
 	}
 
 	log.Step("Test image %s not found — building once (use 'koda build' to do this explicitly)", testImg)
-	if err := e.Images().pullImage(ctx, baseImg); err != nil {
+	if err := x.pullImage(ctx, baseImg); err != nil {
 		return "", fmt.Errorf("pulling base image %s: %w", baseImg, err)
 	}
-	if err := builder.EnsureImageSpec(ctx, e.cli, imageSpec); err != nil {
+	if err := builder.EnsureImageSpec(ctx, x.cli, imageSpec); err != nil {
 		return "", fmt.Errorf("building test image: %w", err)
 	}
 	return testImg, nil
+}
+
+func (x *ImageExecutor) pullImage(ctx context.Context, ref string) error {
+	return pullImageRef(ctx, x.cli, ref)
+}
+
+// resolveProvider picks the right Provider based on the gateway version and
+// assets configuration.
+func (e *Environment) resolveAssetsProvider(ctx context.Context, cache *assets.Cache) (assets.Provider, error) {
+	kongVersion := e.kv.AssetsRelease()
+
+	res, err := e.ResolveAssets(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if res.Reason != "" {
+		log.Infof("assets source: %s%s (%s)", res.Source, formatModeSuffix(res), res.Reason)
+	}
+
+	switch res.Source {
+	case assets.SourceRegistry:
+		return assets.NewRegistryProvider(e.cli, cache, kongVersion, ""), nil
+	case assets.SourcePongo:
+		return assets.NewPongoProvider(cache, kongVersion, res.Ref), nil
+	case assets.SourceLocal:
+		return e.buildLocalProvider(cache, res)
+	}
+	return nil, fmt.Errorf("unknown assets source %q (want one of: %s)", e.cfg.Assets.Source, sourceList())
+}
+
+func currentEditionFromConfig(cfg *config.ProjectConfig) assets.Edition {
+	if strings.EqualFold(strings.TrimSpace(cfg.Gateway.Edition), "enterprise") {
+		return assets.EditionEnterprise
+	}
+	return assets.EditionOSS
+}
+
+func (e *Environment) buildLocalProvider(cache *assets.Cache, resolved assets.Resolution) (assets.Provider, error) {
+	switch resolved.Mode {
+	case assets.ModeSnapshot:
+		if resolved.Ref == "" {
+			return nil, fmt.Errorf("local snapshot mode requires a pinned ref in koda.yaml assets or --assets")
+		}
+		if resolved.Path == "" {
+			return nil, fmt.Errorf("local snapshot mode requires assets_path (set --assets-path or KODA_KONG[_EE]_SOURCE_DIR)")
+		}
+	case assets.ModeLive:
+		if resolved.Path == "" {
+			return nil, fmt.Errorf("local live mode requires assets_path (set --assets-path or KODA_KONG[_EE]_SOURCE_DIR)")
+		}
+	case assets.ModeRemote:
+		if resolved.Ref == "" {
+			return nil, fmt.Errorf("local remote mode requires a pinned ref in koda.yaml assets or --assets")
+		}
+		if currentEditionFromConfig(e.cfg) == assets.EditionEnterprise {
+			return nil, fmt.Errorf("kong-ee assets require a local checkout (set --assets-path or KODA_KONG_EE_SOURCE_DIR)")
+		}
+	}
+
+	return assets.NewLocalProvider(cache, e.kv.AssetsRelease(), currentEditionFromConfig(e.cfg), resolved.Mode, resolved.Ref, resolved.Path), nil
+}
+
+func (e *Environment) ensureAssetsDir(ctx context.Context) (string, error) {
+	if e.assetsDir != "" {
+		return e.assetsDir, nil
+	}
+	cache, err := assets.NewCache()
+	if err != nil {
+		return "", err
+	}
+	provider, err := e.resolveAssetsProvider(ctx, cache)
+	if err != nil {
+		return "", err
+	}
+	dir, err := provider.Materialize(ctx)
+	if err != nil {
+		return "", fmt.Errorf("materializing %s: %w", provider.Describe(), err)
+	}
+	e.assetsDir = dir
+	return dir, nil
+}
+
+func (e *Environment) assetsSyncImage() string {
+	return resolveKongImageRef(e.cfg.Gateway.Edition, e.kv.Version)
 }

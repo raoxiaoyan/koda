@@ -26,25 +26,24 @@ import (
 const assetsDescriptorLabel = "koda.assets-descriptor"
 
 func (x *VolumeExecutor) assetsVolumeName() string {
-	e := x.env
-	return e.ns.VolumeName("assets")
+	return x.ns.VolumeName("assets")
 }
 
 func (x *VolumeExecutor) PrepareAssets(ctx context.Context) error {
-	e := x.env
-	return e.ensureAssets(ctx)
+	_, err := x.env.ensureAssetsDir(ctx)
+	return err
 }
 
 func (x *VolumeExecutor) ensureAssetsVolume(ctx context.Context) error {
-	e := x.env
-	if err := x.PrepareAssets(ctx); err != nil {
+	dir, err := x.env.ensureAssetsDir(ctx)
+	if err != nil {
 		return err
 	}
-	if e.assetsDir == "" {
+	if dir == "" {
 		return fmt.Errorf("test assets directory not materialized")
 	}
 
-	descriptor := assetsDescriptorHash(e.assetsDir)
+	descriptor := assetsDescriptorHash(dir)
 	if existing, ok, err := x.inspectAssetsVolume(ctx); err == nil && ok && existing.Labels[assetsDescriptorLabel] == descriptor {
 		log.Debugf("assets volume %s already in sync (descriptor=%s)", x.assetsVolumeName(), descriptor)
 		return nil
@@ -113,8 +112,7 @@ func assetsDescriptorHash(dir string) string {
 }
 
 func (x *VolumeExecutor) inspectAssetsVolume(ctx context.Context) (dockervolume.Volume, bool, error) {
-	e := x.env
-	v, err := e.cli.VolumeInspect(ctx, x.assetsVolumeName())
+	v, err := x.cli.VolumeInspect(ctx, x.assetsVolumeName())
 	if err != nil {
 		if dockerclient.IsErrNotFound(err) {
 			return dockervolume.Volume{}, false, nil
@@ -125,15 +123,14 @@ func (x *VolumeExecutor) inspectAssetsVolume(ctx context.Context) (dockervolume.
 }
 
 func (x *VolumeExecutor) createAssetsVolume(ctx context.Context, descriptor string) error {
-	e := x.env
 	labels := map[string]string{
 		"koda": "true",
-		"ns":   e.ns.Base,
+		"ns":   x.ns.Base,
 	}
 	if descriptor != "" {
 		labels[assetsDescriptorLabel] = descriptor
 	}
-	_, err := e.cli.VolumeCreate(ctx, dockervolume.CreateOptions{
+	_, err := x.cli.VolumeCreate(ctx, dockervolume.CreateOptions{
 		Name:   x.assetsVolumeName(),
 		Labels: labels,
 	})
@@ -141,35 +138,28 @@ func (x *VolumeExecutor) createAssetsVolume(ctx context.Context, descriptor stri
 }
 
 func (x *VolumeExecutor) removeAssetsVolume(ctx context.Context) error {
-	e := x.env
-	err := e.cli.VolumeRemove(ctx, x.assetsVolumeName(), true)
+	err := x.cli.VolumeRemove(ctx, x.assetsVolumeName(), true)
 	if dockerclient.IsErrNotFound(err) {
 		return nil
 	}
 	return err
 }
 
-// assetsSyncImage returns the image used for the throwaway container that
-// holds the volume mount during CopyToContainer. We reuse the Kong test image
-// rather than pulling a separate busybox image: by the time copyAssetsToVolume
-// is reached (via RunTests / Shell / tail), the test image is always present
-// locally, so no Docker Hub access is required.
-func (e *Environment) assetsSyncImage() string {
-	return e.kongImage()
-}
-
 func (x *VolumeExecutor) copyAssetsToVolume(ctx context.Context) error {
-	e := x.env
-	archive, err := tarDirectory(e.assetsDir)
+	dir, err := x.env.ensureAssetsDir(ctx)
+	if err != nil {
+		return err
+	}
+	archive, err := tarDirectory(dir)
 	if err != nil {
 		return err
 	}
 	defer archive.Close()
 
-	syncImage := e.assetsSyncImage()
-	containerName := e.ns.ContainerName("assets-sync")
-	e.removeContainer(ctx, containerName) //nolint:errcheck
-	resp, err := e.cli.ContainerCreate(ctx, &container.Config{
+	syncImage := x.env.assetsSyncImage()
+	containerName := x.ns.ContainerName("assets-sync")
+	x.removeContainer(ctx, containerName) //nolint:errcheck
+	resp, err := x.cli.ContainerCreate(ctx, &container.Config{
 		Image: syncImage,
 		User:  "root",
 		Cmd:   []string{"true"},
@@ -183,9 +173,9 @@ func (x *VolumeExecutor) copyAssetsToVolume(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer e.cli.ContainerRemove(context.Background(), resp.ID, container.RemoveOptions{Force: true}) //nolint:errcheck
+	defer x.cli.ContainerRemove(context.Background(), resp.ID, container.RemoveOptions{Force: true}) //nolint:errcheck
 
-	return e.cli.CopyToContainer(ctx, resp.ID, "/volume", archive, dockertypes.CopyToContainerOptions{})
+	return x.cli.CopyToContainer(ctx, resp.ID, "/volume", archive, dockertypes.CopyToContainerOptions{})
 }
 
 func tarDirectory(root string) (io.ReadCloser, error) {

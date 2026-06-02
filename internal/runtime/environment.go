@@ -74,7 +74,7 @@ func (e *Environment) Up(ctx context.Context, projectPath string) error {
 	log.Info("Starting environment", "kong", e.kv.Version, "edition", e.cfg.Gateway.Edition)
 	log.Debugf("Namespace: %s", e.ns.Base)
 	log.Debugf("Host UID:GID: %s", e.uid)
-	if err := e.validateCustomCACert(); err != nil {
+	if err := validateCustomCACertConfig(e.cfg); err != nil {
 		return err
 	}
 
@@ -107,25 +107,33 @@ func (e *Environment) Up(ctx context.Context, projectPath string) error {
 	if err := e.Services().startCustomServices(ctx, projectPath); err != nil {
 		return fmt.Errorf("custom services: %w", err)
 	}
+	runtimeSpec, err := e.ResolveRuntimeSpec(projectPath, true, nil)
+	if err != nil {
+		return err
+	}
+	imageSpec, err := e.ResolveImageSpec(false)
+	if err != nil {
+		return err
+	}
 
 	// Test image build.
 	if err := e.Volumes().PrepareAssets(ctx); err != nil {
 		return fmt.Errorf("preparing test assets: %w", err)
 	}
 
-	if err := e.Images().PrepareTestImage(ctx, false); err != nil {
+	if err := e.Images().PrepareTestImage(ctx, imageSpec); err != nil {
 		return fmt.Errorf("building test image: %w", err)
 	}
 
 	log.Step("Preparing Kong runtime volume %s", e.Volumes().runtimeVolumeName())
-	if err := e.Volumes().prepareRuntimeVolume(ctx); err != nil {
+	if err := e.Volumes().prepareRuntimeVolumeSpec(ctx, runtimeSpec); err != nil {
 		return fmt.Errorf("runtime volume: %w", err)
 	}
 
 	// Migrations
 	if e.cfg.Services.Postgres && e.kv.Migrations.BootstrapRequired {
 		log.Step("Running Kong migrations bootstrap")
-		if err := e.Services().runMigrations(ctx); err != nil {
+		if err := e.Services().runMigrations(ctx, runtimeSpec); err != nil {
 			return fmt.Errorf("migrations: %w", err)
 		}
 		log.Success("Migrations complete")

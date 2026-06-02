@@ -9,85 +9,23 @@ import (
 
 	"github.com/docker/docker/api/types/image"
 	"github.com/docker/docker/api/types/mount"
+	dockerclient "github.com/docker/docker/client"
 
 	"github.com/kong/koda/internal/builder"
+	"github.com/kong/koda/internal/config"
 	"github.com/kong/koda/internal/log"
 	"github.com/kong/koda/internal/trust"
+	"github.com/kong/koda/internal/versions"
 )
 
-// ensureDockerfile finds the version-specific Dockerfile or exports the embedded one.
-//
-// Lookup order:
-//  1. versions/{version}/Dockerfile.test - user customization for that version
-//  2. internal/builder/Dockerfile.test   - shared customization in the koda source tree
-//  3. If neither exists, export the embedded template to versions/{version}/Dockerfile.test
-//     so users can customize it later per version.
-//
-// Returns the resolved file path, or "" to use the embedded Dockerfile without exporting it.
-// ensureDockerfile returns the Dockerfile path to use.
-//
-// Resolution priority:
-//  1. versions/{version}/Dockerfile.test - user customization for that version (highest)
-//  2. embedded Dockerfile.test - the default version compiled into the binary
-//
-// When forceExport=true (used by 'koda build --force'), always export the current template to
-// versions/{version}/Dockerfile.test, whether or not the file already exists.
-// When developing koda locally, prefer internal/builder/Dockerfile.test;
-// otherwise fall back to the embedded version compiled into the binary.
+// ensureDockerfile returns the version Dockerfile path, exporting the template when needed.
 func (e *Environment) ensureDockerfile(forceExport bool) string {
-	if e.versionsDir == "" {
-		return ""
-	}
-
-	versionDockerfile := filepath.Join(e.versionsDir, e.kv.Version, "Dockerfile.test")
-	versionDir := filepath.Join(e.versionsDir, e.kv.Version)
-	templateDockerfile := filepath.Join(filepath.Dir(e.versionsDir), "internal", "builder", "Dockerfile.test")
-
-	// Forced build export: refresh the template in the version directory.
-	if forceExport {
-		if err := os.MkdirAll(versionDir, 0755); err == nil {
-			if err := builder.ExportDockerfile(versionDockerfile, e.baseImage(), templateDockerfile); err == nil {
-				log.Infof("Exported Dockerfile → %s", versionDockerfile)
-				log.Infof("Customize it for Kong %s if needed, then run 'koda build --force' again", e.kv.Version)
-			} else {
-				log.Warnf("Could not export Dockerfile: %v", err)
-			}
-		}
-		return versionDockerfile
-	}
-
-	// Normal up: use the version-specific file if it already exists.
-	if _, err := os.Stat(versionDockerfile); err == nil {
-		log.Debugf("Dockerfile: %s", versionDockerfile)
-		return versionDockerfile
-	}
-
-	// First up: export into the version directory so users know they can customize it.
-	if err := os.MkdirAll(versionDir, 0755); err == nil {
-		if err := builder.ExportDockerfile(versionDockerfile, e.baseImage(), templateDockerfile); err == nil {
-			log.Infof("Exported Dockerfile → %s", versionDockerfile)
-			log.Infof("You can customize it and run 'koda build --force' to apply changes")
-			return versionDockerfile
-		}
-	}
-
-	log.Debugf("Dockerfile: using embedded (could not write to %s)", versionDockerfile)
-	return ""
-}
-
-// ResolveDockerfile returns the Dockerfile path to use for this Kong version.
-// When forceExport is true, it refreshes versions/<version>/Dockerfile.test
-// from the current template before returning it.
-func (e *Environment) ResolveDockerfile(forceExport bool) string {
-	return e.ensureDockerfile(forceExport)
+	return resolveDockerfilePath(e.versionsDir, e.kv.Version, e.baseImage(), forceExport)
 }
 
 // baseImage returns the official Kong image (no test tools).
 func (e *Environment) baseImage() string {
-	if e.cfg.Gateway.Image != "" {
-		return e.cfg.Gateway.Image
-	}
-	return e.kv.ImageRef(e.cfg.Gateway.Edition)
+	return resolveBaseImageRef(e.cfg.Gateway.Image, e.kv, e.cfg.Gateway.Edition)
 }
 
 // ResolveTestImage returns the local tag for the test image derived from the
@@ -95,7 +33,7 @@ func (e *Environment) baseImage() string {
 // bind-mounted at runtime, so a single tag covers every assets.use choice.
 func (e *Environment) ResolveTestImage() string {
 	if e.testImageRef == "" {
-		e.testImageRef = builder.TestImageTag(e.cfg.Gateway.Edition, e.kv.Version)
+		e.testImageRef = resolveTestImageTag(e.cfg.Gateway.Edition, e.kv.Version)
 	}
 	return e.testImageRef
 }
@@ -103,23 +41,7 @@ func (e *Environment) ResolveTestImage() string {
 // kongImage returns the image to use for all Kong containers (migrations,
 // tests, shell). Always the test image so busted is available.
 func (e *Environment) kongImage() string {
-	return e.ResolveTestImage()
-}
-
-func (x *ImageExecutor) pullImage(ctx context.Context, ref string) error {
-	e := x.env
-	_, _, err := e.cli.ImageInspectWithRaw(ctx, ref)
-	if err == nil {
-		log.Debugf("Image %s found in local cache", ref)
-		return nil
-	}
-
-	reader, err := e.cli.ImagePull(ctx, ref, image.PullOptions{})
-	if err != nil {
-		return err
-	}
-	defer reader.Close()
-	return log.StreamPullOutput(reader, ref)
+	return resolveKongImageRef(e.cfg.Gateway.Edition, e.kv.Version)
 }
 
 func (e *Environment) kongMounts(projectPath string, pluginReadOnly bool) []mount.Mount {
@@ -155,17 +77,13 @@ func (e *Environment) kongMountsWithTrust(projectPath string, pluginReadOnly boo
 	// fetched. The source cache stays on the host, but containers consume a
 	// Docker-managed volume populated over the API so remote/VM daemons such as
 	// Colima do not need direct access to the cache path.
-	if e.assetsDir != "" {
-		log.Debugf("Mounting test assets volume %s", e.Volumes().assetsVolumeName())
-		mounts = append(mounts, mount.Mount{
-			Type:     mount.TypeVolume,
-			Source:   e.Volumes().assetsVolumeName(),
-			Target:   "/kong",
-			ReadOnly: true,
-		})
-	} else {
-		log.Debugf("Skipping /kong mount: assets directory not materialized yet")
-	}
+	log.Debugf("Mounting test assets volume %s", e.Volumes().assetsVolumeName())
+	mounts = append(mounts, mount.Mount{
+		Type:     mount.TypeVolume,
+		Source:   e.Volumes().assetsVolumeName(),
+		Target:   "/kong",
+		ReadOnly: true,
+	})
 
 	if runtimeTrust.Source != "" {
 		log.Debugf("Mounting custom CA certificate %s", runtimeTrust.Source)
@@ -288,13 +206,6 @@ func (e *Environment) buildKongEnvWithTrust(sidecarEnv map[string]string, runtim
 	return result
 }
 
-func (e *Environment) validateCustomCACert() error {
-	if _, err := e.resolveTrust(); err != nil {
-		return err
-	}
-	return nil
-}
-
 func (e *Environment) resolveTrust() (*trust.Resolution, error) {
 	if e.cfg == nil {
 		e.trust = nil
@@ -321,13 +232,92 @@ func (e *Environment) TrustResolution() (*trust.Resolution, error) {
 	return e.resolveTrust()
 }
 
-func (e *Environment) checkDeprecatedEnv() {
-	for _, dep := range e.kv.Env.Deprecated {
-		if _, set := e.cfg.KongConfig.Env[dep.Name]; set {
+func resolveDockerfilePath(versionsDir, version, baseImage string, forceExport bool) string {
+	if versionsDir == "" {
+		return ""
+	}
+
+	versionDockerfile := filepath.Join(versionsDir, version, "Dockerfile.test")
+	versionDir := filepath.Join(versionsDir, version)
+	templateDockerfile := filepath.Join(filepath.Dir(versionsDir), "internal", "builder", "Dockerfile.test")
+
+	if forceExport {
+		if err := os.MkdirAll(versionDir, 0755); err == nil {
+			if err := builder.ExportDockerfile(versionDockerfile, baseImage, templateDockerfile); err == nil {
+				log.Infof("Exported Dockerfile → %s", versionDockerfile)
+				log.Infof("Customize it for Kong %s if needed, then run 'koda build --force' again", version)
+			} else {
+				log.Warnf("Could not export Dockerfile: %v", err)
+			}
+		}
+		return versionDockerfile
+	}
+
+	if _, err := os.Stat(versionDockerfile); err == nil {
+		log.Debugf("Dockerfile: %s", versionDockerfile)
+		return versionDockerfile
+	}
+
+	if err := os.MkdirAll(versionDir, 0755); err == nil {
+		if err := builder.ExportDockerfile(versionDockerfile, baseImage, templateDockerfile); err == nil {
+			log.Infof("Exported Dockerfile → %s", versionDockerfile)
+			log.Infof("You can customize it and run 'koda build --force' to apply changes")
+			return versionDockerfile
+		}
+	}
+
+	log.Debugf("Dockerfile: using embedded (could not write to %s)", versionDockerfile)
+	return ""
+}
+
+func resolveBaseImageRef(gatewayImage string, kv *versions.KongVersion, edition string) string {
+	if gatewayImage != "" {
+		return gatewayImage
+	}
+	return kv.ImageRef(edition)
+}
+
+func resolveTestImageTag(edition, version string) string {
+	return builder.TestImageTag(edition, version)
+}
+
+func resolveKongImageRef(edition, version string) string {
+	return resolveTestImageTag(edition, version)
+}
+
+func validateCustomCACertConfig(cfg *config.ProjectConfig) error {
+	if cfg == nil {
+		return nil
+	}
+	_, err := trust.ResolveOptional(strings.TrimSpace(cfg.Runtime.CustomCACert))
+	return err
+}
+
+func warnDeprecatedEnv(kv *versions.KongVersion, cfg *config.ProjectConfig) {
+	if kv == nil || cfg == nil {
+		return
+	}
+	for _, dep := range kv.Env.Deprecated {
+		if _, set := cfg.KongConfig.Env[dep.Name]; set {
 			log.Warnf("ENV %q deprecated since Kong %s: %s (use: %s)",
 				dep.Name, dep.Since, dep.Message, dep.Replacement)
 		}
 	}
+}
+
+func pullImageRef(ctx context.Context, cli *dockerclient.Client, ref string) error {
+	_, _, err := cli.ImageInspectWithRaw(ctx, ref)
+	if err == nil {
+		log.Debugf("Image %s found in local cache", ref)
+		return nil
+	}
+
+	reader, err := cli.ImagePull(ctx, ref, image.PullOptions{})
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	return log.StreamPullOutput(reader, ref)
 }
 
 func (e *Environment) checkEEPrereqs() error {

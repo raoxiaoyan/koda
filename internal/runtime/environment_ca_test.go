@@ -163,7 +163,7 @@ func TestValidateCustomCACertRejectsInvalidPEM(t *testing.T) {
 		},
 	}
 
-	if err := e.validateCustomCACert(); err == nil {
+	if err := validateCustomCACertConfig(e.cfg); err == nil {
 		t.Fatal("validateCustomCACert should reject invalid PEM data")
 	}
 }

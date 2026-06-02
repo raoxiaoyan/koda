@@ -3,29 +3,17 @@ package runtime
 import (
 	"context"
 	"fmt"
+	"strings"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/mount"
 	"github.com/kong/koda/internal/builder"
 	"github.com/kong/koda/internal/log"
+	runtimespec "github.com/kong/koda/internal/runtime/spec"
 	"github.com/kong/koda/internal/trust"
 )
 
-type RuntimeSpec struct {
-	Namespace   Namespace
-	ProjectRoot string
-	KongImage   string
-	KongEnv     []string
-	Mounts      []mount.Mount
-	Trust       trust.RuntimeSpec
-}
+type RuntimeSpec = runtimespec.RuntimeSpec
 
-type RuntimeHelperSpec struct {
-	KongImage   string
-	KongEnv     []string
-	Mounts      []mount.Mount
-	NetworkMode container.NetworkMode
-}
+type RuntimeHelperSpec = runtimespec.RuntimeHelperSpec
 
 func (e *Environment) ResolveImageSpec(forceExport bool) (builder.ImageSpec, error) {
 	trustResolution, err := e.resolveTrust()
@@ -42,22 +30,16 @@ func (e *Environment) ResolveImageSpec(forceExport bool) (builder.ImageSpec, err
 	), nil
 }
 
-func (x *ImageExecutor) PrepareTestImage(ctx context.Context, forceExport bool) error {
-	e := x.env
-	baseImg := e.baseImage()
-	if e.cfg.Gateway.Image == "" && !e.kv.HasImageForEdition(e.cfg.Gateway.Edition) {
-		return fmt.Errorf("no %s image configured for Kong %s", e.cfg.Gateway.Edition, e.kv.Version)
+func (x *ImageExecutor) PrepareTestImage(ctx context.Context, imageSpec builder.ImageSpec) error {
+	baseImg := strings.TrimSpace(imageSpec.BaseImage)
+	if baseImg == "" || baseImg == ":" {
+		return fmt.Errorf("no %s image configured for Kong %s", imageSpec.Edition, imageSpec.ResolvedVersion)
 	}
 	log.Step("Pulling base Kong image %s", baseImg)
 	if err := x.pullImage(ctx, baseImg); err != nil {
 		return fmt.Errorf("pulling %s: %w", baseImg, err)
 	}
-
-	imageSpec, err := e.ResolveImageSpec(forceExport)
-	if err != nil {
-		return err
-	}
-	if err := builder.EnsureImageSpec(ctx, e.cli, imageSpec); err != nil {
+	if err := builder.EnsureImageSpec(ctx, x.cli, imageSpec); err != nil {
 		return err
 	}
 	return nil
@@ -73,43 +55,20 @@ func (e *Environment) ResolveRuntimeSpec(projectPath string, pluginReadOnly bool
 		runtimeTrust = trustResolution.Runtime
 	}
 	return RuntimeSpec{
-		Namespace:   e.ns,
-		ProjectRoot: projectPath,
-		KongImage:   e.kongImage(),
-		KongEnv:     e.buildKongEnvWithTrust(sidecarEnv, runtimeTrust),
-		Mounts:      e.kongMountsWithTrust(projectPath, pluginReadOnly, runtimeTrust),
-		Trust:       runtimeTrust,
+		Namespace:     e.ns,
+		ProjectRoot:   projectPath,
+		KongImage:     e.kongImage(),
+		KongEnv:       e.buildKongEnvWithTrust(sidecarEnv, runtimeTrust),
+		Mounts:        e.kongMountsWithTrust(projectPath, pluginReadOnly, runtimeTrust),
+		Trust:         runtimeTrust,
+		RuntimeVolume: e.Volumes().runtimeVolumeName(),
 	}, nil
 }
 
-func (e *Environment) ResolveMigrationSpec() (RuntimeHelperSpec, error) {
-	trustResolution, err := e.resolveTrust()
-	if err != nil {
-		return RuntimeHelperSpec{}, err
-	}
-	runtimeTrust := trust.RuntimeSpec{}
-	if trustResolution != nil {
-		runtimeTrust = trustResolution.Runtime
-	}
-	return RuntimeHelperSpec{
-		KongImage: e.kongImage(),
-		KongEnv:   e.buildKongEnvWithTrust(nil, runtimeTrust),
-		Mounts: []mount.Mount{{
-			Type:   mount.TypeVolume,
-			Source: e.Volumes().runtimeVolumeName(),
-			Target: defaultKongPrefix,
-		}},
-		NetworkMode: container.NetworkMode(e.ns.NetworkName()),
-	}, nil
+func ResolveMigrationHelperSpec(runtimeSpec RuntimeSpec) RuntimeHelperSpec {
+	return runtimespec.ResolveMigrationHelperSpec(runtimeSpec)
 }
 
-func (e *Environment) ResolveRuntimeHelperSpec() RuntimeHelperSpec {
-	return RuntimeHelperSpec{
-		KongImage: e.kongImage(),
-		Mounts: []mount.Mount{{
-			Type:   mount.TypeVolume,
-			Source: e.Volumes().runtimeVolumeName(),
-			Target: defaultKongPrefix,
-		}},
-	}
+func ResolveRuntimeHelperSpec(runtimeSpec RuntimeSpec) RuntimeHelperSpec {
+	return runtimespec.ResolveRuntimeHelperSpec(runtimeSpec)
 }

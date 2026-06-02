@@ -108,10 +108,11 @@ func TestResolveMigrationSpecIncludesTrustEnvAndRuntimeVolume(t *testing.T) {
 		kv: kv,
 	}
 
-	helperSpec, err := e.ResolveMigrationSpec()
+	runtimeSpec, err := e.ResolveRuntimeSpec("/tmp/project", true, nil)
 	if err != nil {
-		t.Fatalf("ResolveMigrationSpec: %v", err)
+		t.Fatalf("ResolveRuntimeSpec: %v", err)
 	}
+	helperSpec := ResolveMigrationHelperSpec(runtimeSpec)
 	if helperSpec.KongImage == "" {
 		t.Fatal("expected migration helper image")
 	}

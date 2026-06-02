@@ -23,9 +23,13 @@ import (
 // ── Namespace-scoped removal ──────────────────────────────────────────────────
 
 func (e *Environment) removeContainer(ctx context.Context, name string) error {
+	return removeContainer(ctx, e.cli, name)
+}
+
+func removeContainer(ctx context.Context, cli *dockerclient.Client, name string) error {
 	timeout := 5
-	e.cli.ContainerStop(ctx, name, container.StopOptions{Timeout: &timeout}) //nolint:errcheck
-	return e.cli.ContainerRemove(ctx, name, container.RemoveOptions{Force: true})
+	cli.ContainerStop(ctx, name, container.StopOptions{Timeout: &timeout}) //nolint:errcheck
+	return cli.ContainerRemove(ctx, name, container.RemoveOptions{Force: true})
 }
 
 func (e *Environment) removeNamespaceContainers(ctx context.Context) ([]string, error) {
@@ -39,8 +43,9 @@ func (e *Environment) removeNamespaceContainers(ctx context.Context) ([]string, 
 	var removeErrs []string
 	seen := make(map[string]struct{})
 
+	composeProject := composeProjectName(e.ns)
 	for _, ctr := range containers {
-		name, target, ok := composeManagedContainer(ctr, prefix, e.composeProjectName())
+		name, target, ok := composeManagedContainer(ctr, prefix, composeProject)
 		if !ok {
 			continue
 		}
@@ -65,13 +70,12 @@ func (e *Environment) removeNamespaceContainers(ctx context.Context) ([]string, 
 }
 
 func (x *VolumeExecutor) RemoveNamespaceVolumes(ctx context.Context) ([]string, error) {
-	e := x.env
-	volumes, err := e.cli.VolumeList(ctx, dockervolume.ListOptions{})
+	volumes, err := x.cli.VolumeList(ctx, dockervolume.ListOptions{})
 	if err != nil {
 		return nil, err
 	}
 
-	prefix := e.ns.Base + "-"
+	prefix := x.ns.Base + "-"
 	var removed []string
 	var removeErrs []string
 	seen := make(map[string]struct{})
@@ -85,7 +89,7 @@ func (x *VolumeExecutor) RemoveNamespaceVolumes(ctx context.Context) ([]string, 
 		}
 		seen[vol.Name] = struct{}{}
 
-		if err := e.cli.VolumeRemove(ctx, vol.Name, true); err != nil {
+		if err := x.cli.VolumeRemove(ctx, vol.Name, true); err != nil {
 			if !dockerclient.IsErrNotFound(err) {
 				removeErrs = append(removeErrs, fmt.Sprintf("%s: %v", vol.Name, err))
 			}
