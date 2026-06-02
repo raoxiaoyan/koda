@@ -11,6 +11,7 @@ import (
 
 	"github.com/kong/koda/internal/buildinfo"
 	"github.com/kong/koda/internal/cacert"
+	"github.com/kong/koda/internal/trust"
 )
 
 func TestTestImageTagOSS(t *testing.T) {
@@ -123,9 +124,9 @@ func TestStreamBuildOutputEmitsHeartbeatWhileSilent(t *testing.T) {
 }
 
 func TestBuildContextIncludesCustomCACert(t *testing.T) {
-	resolved := &cacert.Resolved{Content: []byte("test-cert")}
+	buildTrust := trust.BuildSpec{ContextPath: cacert.BuildContextPath, Content: []byte("test-cert")}
 
-	ctx, err := buildContext([]byte("FROM kong\n"), resolved)
+	ctx, err := buildContext([]byte("FROM kong\n"), buildTrust)
 	if err != nil {
 		t.Fatalf("buildContext: %v", err)
 	}
@@ -140,7 +141,7 @@ func TestBuildContextIncludesCustomCACert(t *testing.T) {
 }
 
 func TestBuildContextIncludesEmptyCustomCACertPlaceholder(t *testing.T) {
-	ctx, err := buildContext([]byte("FROM kong\n"), nil)
+	ctx, err := buildContext([]byte("FROM kong\n"), trust.BuildSpec{ContextPath: cacert.BuildContextPath})
 	if err != nil {
 		t.Fatalf("buildContext: %v", err)
 	}
@@ -198,15 +199,26 @@ func TestEnsureCustomCACertDockerfileRestoresBaseImageUserWhenUnset(t *testing.T
 }
 
 func TestImageMatchesCustomCACertLabel(t *testing.T) {
-	resolved := &cacert.Resolved{SHA256: "abc123"}
-	if !imageMatchesCustomCACertLabel(map[string]string{cacert.ImageLabelSHA256: "abc123"}, resolved) {
+	buildTrust := trust.BuildSpec{Labels: map[string]string{cacert.ImageLabelSHA256: "abc123"}}
+	if !imageMatchesTrustLabelMap(map[string]string{cacert.ImageLabelSHA256: "abc123"}, buildTrust) {
 		t.Fatal("expected matching custom CA label to be accepted")
 	}
-	if imageMatchesCustomCACertLabel(map[string]string{cacert.ImageLabelSHA256: "other"}, resolved) {
+	if imageMatchesTrustLabelMap(map[string]string{cacert.ImageLabelSHA256: "other"}, buildTrust) {
 		t.Fatal("expected mismatched custom CA label to be rejected")
 	}
-	if !imageMatchesCustomCACertLabel(nil, nil) {
+	if !imageMatchesTrustLabelMap(nil, trust.BuildSpec{Labels: map[string]string{cacert.ImageLabelSHA256: ""}}) {
 		t.Fatal("expected nil labels to match when no custom CA is configured")
+	}
+}
+
+func TestNewImageSpecCopiesBuildTrustFromResolution(t *testing.T) {
+	resolved, err := trust.ResolveOptional("")
+	if err != nil {
+		t.Fatalf("ResolveOptional: %v", err)
+	}
+	spec := NewImageSpec("kong:3.9", "3.9.0", "oss", "koda:test", "Dockerfile.test", resolved)
+	if spec.Trust.BuildArgs[cacert.BuildArgEnabled] != cacert.DisabledBuildArgValue {
+		t.Fatalf("BuildArgEnabled = %q, want %q", spec.Trust.BuildArgs[cacert.BuildArgEnabled], cacert.DisabledBuildArgValue)
 	}
 }
 

@@ -144,12 +144,14 @@ Examples:
 
 			warnInvalidAssetsForBuild(ctx, runtimeEnv)
 
-			testImg := runtimeEnv.ResolveTestImage()
-
-			resolvedDockerfilePath := dockerfilePath
-			if resolvedDockerfilePath == "" {
-				resolvedDockerfilePath = runtimeEnv.ResolveDockerfile(force)
+			imageSpec, err := runtimeEnv.ResolveImageSpec(force)
+			if err != nil {
+				return err
 			}
+			if dockerfilePath != "" {
+				imageSpec.DockerfilePath = dockerfilePath
+			}
+			testImg := imageSpec.TestImage
 
 			log.Info("Building test image",
 				"kong", kv.Version,
@@ -167,12 +169,8 @@ Examples:
 				}
 			}
 
-			trustResolution, err := runtimeEnv.TrustResolution()
-			if err != nil {
-				return err
-			}
-
-			if err := builder.BuildTestImageWithTrust(ctx, e.cli, baseImg, testImg, resolvedDockerfilePath, trustResolution, effectiveNoCache); err != nil {
+			imageSpec.BaseImage = baseImg
+			if err := builder.BuildImageSpec(ctx, e.cli, imageSpec, effectiveNoCache); err != nil {
 				log.ClassifyError(err)
 				return err
 			}

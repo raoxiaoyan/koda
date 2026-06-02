@@ -202,26 +202,25 @@ func (e *Environment) EnsureTestImage(ctx context.Context) (string, error) {
 		return "", err
 	}
 
-	testImg := e.ResolveTestImage()
+	imageSpec, err := e.ResolveImageSpec(false)
+	if err != nil {
+		return "", err
+	}
+	testImg := imageSpec.TestImage
 	if builder.ImageExists(ctx, e.cli, testImg) {
 		return testImg, nil
 	}
 
-	baseImg := e.baseImage()
+	baseImg := imageSpec.BaseImage
 	if e.cfg.Gateway.Image == "" && !e.kv.HasImageForEdition(e.cfg.Gateway.Edition) {
 		return "", fmt.Errorf("no %s image configured for Kong %s", e.cfg.Gateway.Edition, e.kv.Version)
-	}
-	trustResolution, err := e.resolveTrust()
-	if err != nil {
-		return "", err
 	}
 
 	log.Step("Test image %s not found — building once (use 'koda build' to do this explicitly)", testImg)
 	if err := e.pullImage(ctx, baseImg); err != nil {
 		return "", fmt.Errorf("pulling base image %s: %w", baseImg, err)
 	}
-	dockerfilePath := e.ensureDockerfile(false)
-	if err := builder.EnsureTestImageWithTrust(ctx, e.cli, baseImg, testImg, dockerfilePath, trustResolution); err != nil {
+	if err := builder.EnsureImageSpec(ctx, e.cli, imageSpec); err != nil {
 		return "", fmt.Errorf("building test image: %w", err)
 	}
 	return testImg, nil

@@ -130,23 +130,26 @@ func EnsureTestImage(ctx context.Context, cli *dockerclient.Client, baseImage, t
 }
 
 func EnsureTestImageWithTrust(ctx context.Context, cli *dockerclient.Client, baseImage, testImage, dockerfilePath string, trustResolution *trust.Resolution) error {
-	resolvedCACert := resolvedCACertFromTrust(trustResolution)
-	if ImageExists(ctx, cli, testImage) {
-		matches, err := imageMatchesCustomCACert(ctx, cli, testImage, resolvedCACert)
+	return EnsureImageSpec(ctx, cli, NewImageSpec(baseImage, "", "", testImage, dockerfilePath, trustResolution))
+}
+
+func EnsureImageSpec(ctx context.Context, cli *dockerclient.Client, spec ImageSpec) error {
+	if ImageExists(ctx, cli, spec.TestImage) {
+		matches, err := imageMatchesTrustLabel(ctx, cli, spec.TestImage, spec.Trust)
 		if err == nil && matches {
-			log.Debugf("Test image %s found in local cache", testImage)
+			log.Debugf("Test image %s found in local cache", spec.TestImage)
 			return nil
 		}
 		if err != nil {
-			log.Warnf("Could not inspect custom CA metadata for %s, rebuilding: %v", testImage, err)
+			log.Warnf("Could not inspect custom CA metadata for %s, rebuilding: %v", spec.TestImage, err)
 		} else {
-			log.Step("Rebuilding test image %s because the configured custom CA certificate changed", testImage)
+			log.Step("Rebuilding test image %s because the configured custom CA certificate changed", spec.TestImage)
 		}
 	} else {
-		log.Step("Building test image %s (runs once, then cached)", testImage)
+		log.Step("Building test image %s (runs once, then cached)", spec.TestImage)
 	}
 
-	return buildImage(ctx, cli, baseImage, testImage, dockerfilePath, resolvedCACert, false)
+	return buildImage(ctx, cli, spec, false)
 }
 
 // BuildTestImage forces a (re)build of the test image. Called by `koda build`.
@@ -159,7 +162,11 @@ func BuildTestImage(ctx context.Context, cli *dockerclient.Client, baseImage, te
 }
 
 func BuildTestImageWithTrust(ctx context.Context, cli *dockerclient.Client, baseImage, testImage, dockerfilePath string, trustResolution *trust.Resolution, noCache bool) error {
-	return buildImage(ctx, cli, baseImage, testImage, dockerfilePath, resolvedCACertFromTrust(trustResolution), noCache)
+	return BuildImageSpec(ctx, cli, NewImageSpec(baseImage, "", "", testImage, dockerfilePath, trustResolution), noCache)
+}
+
+func BuildImageSpec(ctx context.Context, cli *dockerclient.Client, spec ImageSpec, noCache bool) error {
+	return buildImage(ctx, cli, spec, noCache)
 }
 
 // ResolveImageVersion executes `kong version` inside the image and returns the
@@ -263,15 +270,15 @@ func ExportDockerfile(destPath, baseImage, templatePath string) error {
 
 // buildImage is the shared build implementation used by EnsureTestImage and
 // BuildTestImage.
-func buildImage(ctx context.Context, cli *dockerclient.Client, baseImage, testImage, dockerfilePath string, customCACert *cacert.Resolved, noCache bool) error {
+func buildImage(ctx context.Context, cli *dockerclient.Client, spec ImageSpec, noCache bool) error {
 	var dockerfileBytes []byte
-	if dockerfilePath != "" {
-		data, err := os.ReadFile(dockerfilePath)
+	if spec.DockerfilePath != "" {
+		data, err := os.ReadFile(spec.DockerfilePath)
 		if err != nil {
-			return fmt.Errorf("reading Dockerfile %s: %w", dockerfilePath, err)
+			return fmt.Errorf("reading Dockerfile %s: %w", spec.DockerfilePath, err)
 		}
 		dockerfileBytes = data
-		log.Debugf("Using Dockerfile: %s", dockerfilePath)
+		log.Debugf("Using Dockerfile: %s", spec.DockerfilePath)
 	} else {
 		dockerfileBytes = dockerfile
 		log.Debugf("Using embedded Dockerfile.test")
@@ -279,22 +286,22 @@ func buildImage(ctx context.Context, cli *dockerclient.Client, baseImage, testIm
 	baseUser := ""
 	if !bytes.Contains(dockerfileBytes, []byte(cacert.BuildArgEnabled)) {
 		var err error
-		baseUser, err = imageDefaultUser(ctx, cli, baseImage)
+		baseUser, err = imageDefaultUser(ctx, cli, spec.BaseImage)
 		if err != nil {
-			return fmt.Errorf("inspecting base image %s: %w", baseImage, err)
+			return fmt.Errorf("inspecting base image %s: %w", spec.BaseImage, err)
 		}
 	}
 	dockerfileBytes = ensureCustomCACertDockerfile(dockerfileBytes, baseUser)
 
-	buildCtx, err := buildContext(dockerfileBytes, customCACert)
+	buildCtx, err := buildContext(dockerfileBytes, spec.Trust)
 	if err != nil {
 		return fmt.Errorf("preparing build context: %w", err)
 	}
-	buildArgs := imageBuildArgs(baseImage, customCACert)
-	labels := imageBuildLabels(customCACert)
+	buildArgs := imageBuildArgs(spec.BaseImage, spec.Trust)
+	labels := imageBuildLabels(spec.Trust)
 
 	resp, err := cli.ImageBuild(ctx, buildCtx, types.ImageBuildOptions{
-		Tags:       []string{testImage},
+		Tags:       []string{spec.TestImage},
 		Dockerfile: "Dockerfile",
 		BuildArgs:  buildArgs,
 		Labels:     labels,
@@ -308,16 +315,16 @@ func buildImage(ctx context.Context, cli *dockerclient.Client, baseImage, testIm
 
 	if err := streamBuildOutput(resp.Body); err != nil {
 		return fmt.Errorf("build failed: %w\n  To debug manually:\n    docker build --build-arg KONG_BASE_IMAGE=%s -t %s -f internal/builder/Dockerfile.test .",
-			err, baseImage, testImage)
+			err, spec.BaseImage, spec.TestImage)
 	}
 
-	log.Success("Test image built", "image", testImage)
+	log.Success("Test image built", "image", spec.TestImage)
 	return nil
 }
 
 // buildContext creates an in-memory tar archive containing Dockerfile for the
 // Docker build API.
-func buildContext(df []byte, customCACert *cacert.Resolved) (io.Reader, error) {
+func buildContext(df []byte, buildTrust trust.BuildSpec) (io.Reader, error) {
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
 	if err := tw.WriteHeader(&tar.Header{
@@ -331,12 +338,13 @@ func buildContext(df []byte, customCACert *cacert.Resolved) (io.Reader, error) {
 		return nil, err
 	}
 
-	certContent := []byte(nil)
-	if customCACert != nil {
-		certContent = customCACert.Content
+	contextPath := buildTrust.ContextPath
+	if contextPath == "" {
+		contextPath = cacert.BuildContextPath
 	}
+	certContent := buildTrust.Content
 	if err := tw.WriteHeader(&tar.Header{
-		Name: cacert.BuildContextPath,
+		Name: contextPath,
 		Size: int64(len(certContent)),
 		Mode: 0644,
 	}); err != nil {
@@ -353,55 +361,45 @@ func buildContext(df []byte, customCACert *cacert.Resolved) (io.Reader, error) {
 	return &buf, nil
 }
 
-func imageBuildArgs(baseImage string, customCACert *cacert.Resolved) map[string]*string {
-	enabled := cacert.DisabledBuildArgValue
-	sha := ""
-	if customCACert != nil {
-		enabled = cacert.EnabledBuildArgValue
-		sha = customCACert.SHA256
+func imageBuildArgs(baseImage string, buildTrust trust.BuildSpec) map[string]*string {
+	args := map[string]*string{
+		"KONG_BASE_IMAGE": &baseImage,
 	}
-	return map[string]*string{
-		"KONG_BASE_IMAGE":      &baseImage,
-		cacert.BuildArgEnabled: &enabled,
-		cacert.BuildArgSHA256:  &sha,
+	for key, value := range buildTrust.BuildArgs {
+		valueCopy := value
+		args[key] = &valueCopy
 	}
+	return args
 }
 
-func imageBuildLabels(customCACert *cacert.Resolved) map[string]string {
-	sha := ""
-	if customCACert != nil {
-		sha = customCACert.SHA256
+func imageBuildLabels(buildTrust trust.BuildSpec) map[string]string {
+	labels := make(map[string]string, len(buildTrust.Labels))
+	for key, value := range buildTrust.Labels {
+		labels[key] = value
 	}
-	return map[string]string{cacert.ImageLabelSHA256: sha}
+	if len(labels) == 0 {
+		labels[cacert.ImageLabelSHA256] = ""
+	}
+	return labels
 }
 
-func imageMatchesCustomCACert(ctx context.Context, cli *dockerclient.Client, imageRef string, customCACert *cacert.Resolved) (bool, error) {
+func imageMatchesTrustLabel(ctx context.Context, cli *dockerclient.Client, imageRef string, buildTrust trust.BuildSpec) (bool, error) {
 	inspect, _, err := cli.ImageInspectWithRaw(ctx, imageRef)
 	if err != nil {
 		return false, err
 	}
 	if inspect.Config == nil {
-		return imageMatchesCustomCACertLabel(nil, customCACert), nil
+		return imageMatchesTrustLabelMap(nil, buildTrust), nil
 	}
-	return imageMatchesCustomCACertLabel(inspect.Config.Labels, customCACert), nil
+	return imageMatchesTrustLabelMap(inspect.Config.Labels, buildTrust), nil
 }
 
-func imageMatchesCustomCACertLabel(labels map[string]string, customCACert *cacert.Resolved) bool {
-	desiredSHA := ""
-	if customCACert != nil {
-		desiredSHA = customCACert.SHA256
-	}
+func imageMatchesTrustLabelMap(labels map[string]string, buildTrust trust.BuildSpec) bool {
+	desiredSHA := buildTrust.Labels[cacert.ImageLabelSHA256]
 	if labels == nil {
 		return desiredSHA == ""
 	}
 	return labels[cacert.ImageLabelSHA256] == desiredSHA
-}
-
-func resolvedCACertFromTrust(trustResolution *trust.Resolution) *cacert.Resolved {
-	if trustResolution == nil {
-		return nil
-	}
-	return trustResolution.ResolvedCACert()
 }
 
 func legacyEnsureCustomCACertDockerfile(df []byte) []byte {

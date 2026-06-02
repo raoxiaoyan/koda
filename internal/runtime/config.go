@@ -122,6 +122,19 @@ func (e *Environment) pullImage(ctx context.Context, ref string) error {
 }
 
 func (e *Environment) kongMounts(projectPath string, pluginReadOnly bool) []mount.Mount {
+	trustResolution, err := e.resolveTrust()
+	if err != nil {
+		log.Warnf("Skipping custom CA certificate mount: %v", err)
+		return e.kongMountsWithTrust(projectPath, pluginReadOnly, trust.RuntimeSpec{})
+	}
+	runtimeTrust := trust.RuntimeSpec{}
+	if trustResolution != nil {
+		runtimeTrust = trustResolution.Runtime
+	}
+	return e.kongMountsWithTrust(projectPath, pluginReadOnly, runtimeTrust)
+}
+
+func (e *Environment) kongMountsWithTrust(projectPath string, pluginReadOnly bool, runtimeTrust trust.RuntimeSpec) []mount.Mount {
 	mounts := []mount.Mount{
 		{
 			Type:     mount.TypeBind,
@@ -153,16 +166,12 @@ func (e *Environment) kongMounts(projectPath string, pluginReadOnly bool) []moun
 		log.Debugf("Skipping /kong mount: assets directory not materialized yet")
 	}
 
-	// Mount custom CA certificate if provided.
-	trustResolution, err := e.resolveTrust()
-	if err != nil {
-		log.Warnf("Skipping custom CA certificate mount: %v", err)
-	} else if trustResolution != nil && trustResolution.Enabled {
-		log.Debugf("Mounting custom CA certificate %s", trustResolution.Runtime.Source)
+	if runtimeTrust.Source != "" {
+		log.Debugf("Mounting custom CA certificate %s", runtimeTrust.Source)
 		mounts = append(mounts, mount.Mount{
 			Type:     mount.TypeBind,
-			Source:   trustResolution.Runtime.Source,
-			Target:   trustResolution.Runtime.Target,
+			Source:   runtimeTrust.Source,
+			Target:   runtimeTrust.Target,
 			ReadOnly: true,
 		})
 	}
@@ -173,6 +182,19 @@ func (e *Environment) kongMounts(projectPath string, pluginReadOnly bool) []moun
 // buildKongEnv assembles all KONG_* env vars.
 // Priority: version defaults < user config < required DB config < sidecarEnv
 func (e *Environment) buildKongEnv(sidecarEnv map[string]string) []string {
+	trustResolution, err := e.resolveTrust()
+	if err != nil {
+		log.Warnf("Skipping custom CA environment variables: %v", err)
+		return e.buildKongEnvWithTrust(sidecarEnv, trust.RuntimeSpec{})
+	}
+	runtimeTrust := trust.RuntimeSpec{}
+	if trustResolution != nil {
+		runtimeTrust = trustResolution.Runtime
+	}
+	return e.buildKongEnvWithTrust(sidecarEnv, runtimeTrust)
+}
+
+func (e *Environment) buildKongEnvWithTrust(sidecarEnv map[string]string, runtimeTrust trust.RuntimeSpec) []string {
 	env := map[string]string{}
 
 	// Version-level defaults
@@ -251,15 +273,11 @@ func (e *Environment) buildKongEnv(sidecarEnv map[string]string) []string {
 		log.Warnf("Set via: env KONG_LICENSE_DATA, koda.yaml gateway.license_data, or gateway.license_path")
 	}
 
-	// Custom CA certificate: set environment variables to point to mounted certificate
-	trustResolution, err := e.resolveTrust()
-	if err != nil {
-		log.Warnf("Skipping custom CA environment variables: %v", err)
-	} else if trustResolution != nil && trustResolution.Enabled {
-		for k, v := range trustResolution.Runtime.Env {
+	if runtimeTrust.Target != "" {
+		for k, v := range runtimeTrust.Env {
 			env[k] = v
 		}
-		log.Debugf("Custom CA certificate configured at %s", trustResolution.Runtime.Target)
+		log.Debugf("Custom CA certificate configured at %s", runtimeTrust.Target)
 	}
 
 	result := make([]string, 0, len(env))

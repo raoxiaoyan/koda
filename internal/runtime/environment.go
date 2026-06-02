@@ -119,8 +119,6 @@ func (e *Environment) Up(ctx context.Context, projectPath string) error {
 		return fmt.Errorf("pulling %s: %w", baseImg, err)
 	}
 
-	testImg := e.ResolveTestImage()
-
 	// Materialize spec assets to a host cache directory; bind-mounted later.
 	if err := e.ensureAssets(ctx); err != nil {
 		return fmt.Errorf("preparing test assets: %w", err)
@@ -128,9 +126,12 @@ func (e *Environment) Up(ctx context.Context, projectPath string) error {
 
 	// Resolve or export the Dockerfile for the current version.
 	// Priority: versions/{version}/Dockerfile.test > embedded Dockerfile.test
-	dockerfilePath := e.ensureDockerfile(false)
+	imageSpec, err := e.ResolveImageSpec(false)
+	if err != nil {
+		return err
+	}
 
-	if err := builder.EnsureTestImage(ctx, e.cli, baseImg, testImg, dockerfilePath, e.cfg.Runtime.CustomCACert); err != nil {
+	if err := builder.EnsureImageSpec(ctx, e.cli, imageSpec); err != nil {
 		return fmt.Errorf("building test image: %w", err)
 	}
 

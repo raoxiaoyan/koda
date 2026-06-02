@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	dockernetwork "github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/api/types/container"
+	dockernetwork "github.com/docker/docker/api/types/network"
 	"github.com/docker/docker/pkg/stdcopy"
 	"github.com/moby/term"
 
@@ -34,8 +34,6 @@ func (e *Environment) RunTests(ctx context.Context, projectPath string, bustedAr
 	if err := e.clearRuntimeVolume(ctx); err != nil {
 		return fmt.Errorf("resetting Kong runtime volume: %w", err)
 	}
-	kongImage := e.kongImage()
-
 	specDir := e.cfg.Test.SpecDir
 	if specDir == "" {
 		specDir = "spec"
@@ -69,16 +67,19 @@ func (e *Environment) RunTests(ctx context.Context, projectPath string, bustedAr
 	log.Info("Running tests", "kong", e.kv.Version)
 	log.Debugf("Command: %s", strings.Join(cmd, " "))
 
-	mounts := e.kongMounts(projectPath, true)
+	runtimeSpec, err := e.ResolveRuntimeSpec(projectPath, true, nil)
+	if err != nil {
+		return err
+	}
 
 	containerName := e.ns.ContainerName("test-run")
 	e.removeContainer(ctx, containerName) //nolint:errcheck
 	resp, err := e.cli.ContainerCreate(ctx, &container.Config{
-		Image: kongImage,
+		Image: runtimeSpec.KongImage,
 		Cmd:   cmd,
-		Env:   e.buildKongEnv(nil),
+		Env:   runtimeSpec.KongEnv,
 	}, &container.HostConfig{
-		Mounts:      mounts,
+		Mounts:      runtimeSpec.Mounts,
 		NetworkMode: container.NetworkMode(e.ns.NetworkName()),
 	}, &dockernetwork.NetworkingConfig{
 		EndpointsConfig: map[string]*dockernetwork.EndpointSettings{
@@ -137,12 +138,15 @@ func (e *Environment) Shell(ctx context.Context, projectPath string) error {
 	if err := e.prepareRuntimeVolume(ctx); err != nil {
 		return fmt.Errorf("runtime volume: %w", err)
 	}
-	kongImage := e.kongImage()
+	runtimeSpec, err := e.ResolveRuntimeSpec(projectPath, false, nil)
+	if err != nil {
+		return err
+	}
 
 	resp, err := e.cli.ContainerCreate(ctx, &container.Config{
-		Image:        kongImage,
+		Image:        runtimeSpec.KongImage,
 		Cmd:          []string{"/bin/bash"},
-		Env:          e.buildKongEnv(nil),
+		Env:          runtimeSpec.KongEnv,
 		WorkingDir:   "/custom-plugin",
 		Tty:          true,
 		OpenStdin:    true,
@@ -150,7 +154,7 @@ func (e *Environment) Shell(ctx context.Context, projectPath string) error {
 		AttachStdout: true,
 		AttachStderr: true,
 	}, &container.HostConfig{
-		Mounts:      e.kongMounts(projectPath, false),
+		Mounts:      runtimeSpec.Mounts,
 		NetworkMode: container.NetworkMode(e.ns.NetworkName()),
 	}, nil, nil, e.ns.ContainerName("shell"))
 	if err != nil {
@@ -225,13 +229,16 @@ func (e *Environment) TailFile(ctx context.Context, projectPath, filePath string
 	if err := e.ensureAssetsVolume(ctx); err != nil {
 		return "", err
 	}
-	kongImage := e.kongImage()
+	runtimeSpec, err := e.ResolveRuntimeSpec(projectPath, true, nil)
+	if err != nil {
+		return "", err
+	}
 	resp, err := e.cli.ContainerCreate(ctx, &container.Config{
-		Image: kongImage,
+		Image: runtimeSpec.KongImage,
 		Cmd:   []string{"bash", "-c", script, "koda-tail", filePath},
-		Env:   e.buildKongEnv(nil),
+		Env:   runtimeSpec.KongEnv,
 	}, &container.HostConfig{
-		Mounts:      e.kongMounts(projectPath, true),
+		Mounts:      runtimeSpec.Mounts,
 		NetworkMode: container.NetworkMode(e.ns.NetworkName()),
 	}, nil, nil, containerName)
 	if err != nil {
@@ -264,7 +271,7 @@ func (e *Environment) TailFile(ctx context.Context, projectPath, filePath string
 			case <-ctx.Done():
 				timeout := 1
 				e.cli.ContainerStop(context.Background(), resp.ID, container.StopOptions{Timeout: &timeout}) //nolint:errcheck
-				out.Close()                                                                                   //nolint:errcheck
+				out.Close()                                                                                  //nolint:errcheck
 				return "", nil
 			case err := <-copyErrCh:
 				if ctx.Err() != nil {
