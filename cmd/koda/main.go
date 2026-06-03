@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/signal"
@@ -16,6 +15,7 @@ import (
 	dockerclient "github.com/docker/docker/client"
 	"github.com/spf13/cobra"
 
+	"github.com/kong/koda/internal/app"
 	"github.com/kong/koda/internal/assets"
 	"github.com/kong/koda/internal/builder"
 	"github.com/kong/koda/internal/buildinfo"
@@ -85,19 +85,17 @@ concurrent matrix testing, and a first-class developer experience.`,
 	}
 }
 
-// resolveAssetsFlagInputs parses the --assets shortcut and returns the source
-// and ref values that should be merged into cfg.Assets. assets.path remains a
-// separate flag because filesystem paths contain characters (@, :, spaces)
-// that would make a packed locator fragile.
-func resolveAssetsFlagInputs(shortcut string) (string, string, error) {
-	if strings.TrimSpace(shortcut) == "" {
-		return "", "", nil
+// currentFlags builds an app.Flags from the current global CLI flags.
+func currentFlags() app.Flags {
+	return app.Flags{
+		KongVersion:  flagKongVersion,
+		KongImage:    flagKongImage,
+		Edition:      flagEdition,
+		Project:      flagProject,
+		Assets:       flagAssets,
+		AssetsPath:   flagAssetsPath,
+		CustomCACert: flagCustomCACert,
 	}
-	source, ref, err := config.ParseAssetsShortcut(shortcut)
-	if err != nil {
-		return "", "", err
-	}
-	return source, ref, nil
 }
 
 type buildAssetsValidator interface {
@@ -117,381 +115,6 @@ func warnInvalidAssetsForBuild(ctx context.Context, env buildAssetsValidator) {
 		log.Warnf("Configured test assets are not ready: %v", err)
 		log.Warnf("koda build will continue, but koda up / koda run may fail until assets are fixed")
 	}
-}
-
-// ── Shared setup ────────────────────────────────────────────────────────────
-
-type env struct {
-	cli         *dockerclient.Client
-	cfg         *config.ProjectConfig
-	configMeta  config.LoadMetadata
-	registry    *versions.Registry
-	projectPath string
-	versionsDir string
-}
-
-func setup() (*env, error) {
-	cwd, cwdErr := os.Getwd()
-
-	// Resolve project path: CLI -C > env KODA_PROJECT > CWD
-	// (koda.yaml koda_project applied after config load)
-	var err error
-	projectPath := flagProject
-	if projectPath == "" {
-		projectPath = os.Getenv("KODA_PROJECT")
-	}
-	if projectPath == "" {
-		if cwdErr != nil {
-			return nil, cwdErr
-		}
-		projectPath = cwd
-	}
-	projectPath, err = filepath.Abs(projectPath)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := os.Stat(projectPath); err != nil {
-		return nil, fmt.Errorf("project directory %q not found: %w", projectPath, err)
-	}
-
-	// Load config
-	allowCurrentDirConfigFallback := flagProject == "" && os.Getenv("KODA_PROJECT") != "" && cwdErr == nil
-	cfg, loadMeta, err := loadConfigWithFallback(projectPath, cwd, allowCurrentDirConfigFallback)
-	if err != nil {
-		return nil, fmt.Errorf("loading config: %w", err)
-	}
-
-	// koda.yaml koda_project: lowest priority, only if no flag or env
-	if flagProject == "" && os.Getenv("KODA_PROJECT") == "" && cfg.KodaProject != "" {
-		if p, err := filepath.Abs(cfg.KodaProject); err == nil {
-			if _, err := os.Stat(p); err == nil {
-				projectPath = p
-			} else {
-				log.Warnf("koda.yaml koda_project %q not found, using %s", cfg.KodaProject, projectPath)
-			}
-		}
-	}
-	log.Debugf("Project: %s", projectPath)
-
-	if envImage := strings.TrimSpace(os.Getenv("KONG_IMAGE")); envImage != "" && flagKongImage == "" {
-		cfg.Gateway.Image = envImage
-	}
-
-	// Handle custom CA cert: flag > env > koda.yaml
-	customCACert := flagCustomCACert
-	if customCACert == "" {
-		customCACert = os.Getenv(cacert.EnvVar)
-	}
-
-	config.ApplyFlags(cfg, flagKongVersion, flagEdition, flagKongImage, customCACert, 0)
-	if _, _, err := resolveAssetsFlagInputs(flagAssets); err != nil {
-		return nil, err
-	}
-	if err := config.ApplyAssetsFlags(cfg, flagAssets, flagAssetsPath); err != nil {
-		return nil, err
-	}
-	if err := config.ValidateAssetsSource(cfg.Assets.Source); err != nil {
-		return nil, err
-	}
-
-	// Resolve versions dir: env KODA_VERSIONS_DIR > koda.yaml koda_versions_dir > auto-detect > embedded
-	versionsDir := os.Getenv("KODA_VERSIONS_DIR")
-	explicitVersionsDir := versionsDir != ""
-	if versionsDir == "" && cfg.KodaVersionsDir != "" {
-		versionsDir = cfg.KodaVersionsDir
-		explicitVersionsDir = true
-		log.Debugf("Versions dir from koda.yaml: %s", versionsDir)
-	}
-	if versionsDir == "" {
-		versionsDir, err = findVersionsDir(projectPath)
-		if err != nil {
-			log.Debug("Versions dir not found on disk, using embedded versions registry")
-			versionsDir = ""
-		}
-	}
-
-	registry, err := versions.LoadRegistry(versionsDir)
-	if err != nil {
-		source := versionsDir
-		if source == "" {
-			source = "embedded registry"
-		}
-		return nil, fmt.Errorf("loading version registry from %s: %w", source, err)
-	}
-
-	runtimeVersionsDir, err := versions.EnsureDir(versionsDir)
-	if err != nil {
-		return nil, fmt.Errorf("preparing versions directory: %w", err)
-	}
-	if versionsDir == "" && !explicitVersionsDir {
-		log.Debugf("Embedded versions materialized at %s", runtimeVersionsDir)
-	}
-
-	cli, err := runtime.NewDockerClient()
-	if err != nil {
-		return nil, err
-	}
-
-	if err := normalizeGatewayConfig(cfg, loadMeta, registry, cli); err != nil {
-		return nil, err
-	}
-
-	return &env{cli: cli, cfg: cfg, configMeta: loadMeta, registry: registry, projectPath: projectPath, versionsDir: runtimeVersionsDir}, nil
-}
-
-func loadConfigWithFallback(projectPath, cwd string, allowCurrentDirFallback bool) (*config.ProjectConfig, config.LoadMetadata, error) {
-	cfg, meta, err := config.Load(projectPath)
-	if err != nil {
-		return nil, meta, err
-	}
-
-	if !allowCurrentDirFallback || meta.ConfigFileFound || cwd == "" || cwd == projectPath {
-		return cfg, meta, nil
-	}
-
-	fallbackCfg, fallbackMeta, err := config.Load(cwd)
-	if err != nil {
-		return nil, fallbackMeta, err
-	}
-	if fallbackMeta.ConfigFileFound {
-		log.Debugf("No koda.yaml found under project path %s; using config from current directory %s", projectPath, cwd)
-		return fallbackCfg, fallbackMeta, nil
-	}
-
-	return cfg, meta, nil
-}
-
-func normalizeGatewayConfig(cfg *config.ProjectConfig, meta config.LoadMetadata, registry *versions.Registry, cli *dockerclient.Client) error {
-	versionExplicit := flagKongVersion != "" || meta.GatewayVersionSet
-	editionExplicit := flagEdition != "" || meta.GatewayEditionSet
-	imageExplicit := flagKongImage != "" || strings.TrimSpace(os.Getenv("KONG_IMAGE")) != "" || meta.GatewayImageSet
-
-	if !versionExplicit {
-		switch {
-		case imageExplicit:
-			cfg.Gateway.Version = ""
-		case editionExplicit && cfg.Gateway.Edition == "enterprise":
-			kv, err := registry.LatestForEdition("enterprise")
-			if err != nil {
-				return err
-			}
-			cfg.Gateway.Version = kv.Version
-		default:
-			kv, err := registry.LatestForEdition("oss")
-			if err != nil {
-				return err
-			}
-			cfg.Gateway.Version = kv.Version
-		}
-	}
-
-	if !editionExplicit {
-		edition, err := inferGatewayEdition(cfg, registry, cli)
-		if err != nil {
-			return err
-		}
-		cfg.Gateway.Edition = edition
-	}
-
-	if cfg.Gateway.Edition == "" {
-		cfg.Gateway.Edition = "oss"
-	}
-
-	return nil
-}
-
-func inferGatewayEdition(cfg *config.ProjectConfig, registry *versions.Registry, cli *dockerclient.Client) (string, error) {
-	if cfg.Gateway.Image != "" && cfg.Gateway.Version != versions.DevelopmentVersionAlias && cfg.Gateway.Version != versions.DevelopmentEEVersionAlias {
-		imageVersion, err := builder.ResolveImageVersion(context.Background(), cli, cfg.Gateway.Image, resolveGatewayLicense(cfg))
-		if err != nil {
-			return "", fmt.Errorf("reading Kong version from gateway image %s: %w", cfg.Gateway.Image, err)
-		}
-		if kv, err := registry.Resolve(imageVersion); err == nil {
-			if kv.HasImageForEdition("oss") && !kv.HasImageForEdition("enterprise") {
-				return "oss", nil
-			}
-			if kv.HasImageForEdition("enterprise") && !kv.HasImageForEdition("oss") {
-				return "enterprise", nil
-			}
-		}
-		return inferEditionFromVersionSpec(imageVersion), nil
-	}
-
-	if cfg.Gateway.Version == "" || cfg.Gateway.Version == "latest" {
-		return "oss", nil
-	}
-
-	if strings.HasSuffix(cfg.Gateway.Version, ".x") {
-		return inferEditionFromVersionSpec(cfg.Gateway.Version), nil
-	}
-
-	if cfg.Gateway.Version == versions.DevelopmentVersionAlias || cfg.Gateway.Version == versions.DevelopmentEEVersionAlias {
-		return inferEditionFromVersionSpec(cfg.Gateway.Version), nil
-	}
-
-	if kv, err := registry.Resolve(cfg.Gateway.Version); err == nil {
-		if kv.HasImageForEdition("oss") && !kv.HasImageForEdition("enterprise") {
-			return "oss", nil
-		}
-		if kv.HasImageForEdition("enterprise") && !kv.HasImageForEdition("oss") {
-			return "enterprise", nil
-		}
-	}
-
-	return inferEditionFromVersionSpec(cfg.Gateway.Version), nil
-}
-
-func inferEditionFromVersionSpec(spec string) string {
-	switch spec {
-	case "", "latest", versions.DevelopmentVersionAlias:
-		return "oss"
-	case versions.DevelopmentEEVersionAlias:
-		return "enterprise"
-	}
-
-	if strings.HasSuffix(spec, ".x") {
-		if strings.Count(spec, ".") >= 3 {
-			return "enterprise"
-		}
-		return "oss"
-	}
-
-	if strings.Count(spec, ".") >= 3 {
-		return "enterprise"
-	}
-	return "oss"
-}
-
-func (e *env) resolveVersion() (*versions.KongVersion, error) {
-	if e.cfg.Gateway.Image != "" {
-		if e.cfg.Gateway.Version == versions.DevelopmentVersionAlias || e.cfg.Gateway.Version == versions.DevelopmentEEVersionAlias {
-			return e.registry.ResolveForEdition(e.cfg.Gateway.Version, e.cfg.Gateway.Edition)
-		}
-
-		imageVersion, err := builder.ResolveImageVersion(context.Background(), e.cli, e.cfg.Gateway.Image, resolveGatewayLicense(e.cfg))
-		if err != nil {
-			return nil, fmt.Errorf("reading Kong version from gateway image %s: %w", e.cfg.Gateway.Image, err)
-		}
-		kv, err := e.registry.ResolveForEdition(imageVersion, e.cfg.Gateway.Edition)
-		if err != nil {
-			return nil, fmt.Errorf("gateway image %s reports unsupported Kong version %q: %w", e.cfg.Gateway.Image, imageVersion, err)
-		}
-		log.Infof("Custom Kong image %s reports Kong %s", e.cfg.Gateway.Image, imageVersion)
-		return kv, nil
-	}
-	return e.registry.ResolveForEdition(e.cfg.Gateway.Version, e.cfg.Gateway.Edition)
-}
-
-func resolveGatewayLicense(cfg *config.ProjectConfig) string {
-	license := strings.TrimSpace(os.Getenv("KONG_LICENSE_DATA"))
-	if license != "" {
-		return license
-	}
-
-	license = strings.TrimSpace(cfg.Gateway.LicenseData)
-	if license != "" {
-		return license
-	}
-
-	if cfg.Gateway.LicensePath == "" {
-		return ""
-	}
-
-	data, err := os.ReadFile(cfg.Gateway.LicensePath)
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(data))
-}
-
-type gatewayLicenseStatus struct {
-	Source string
-	Bytes  int
-}
-
-func inspectGatewayLicense(cfg *config.ProjectConfig) (gatewayLicenseStatus, error) {
-	if license := strings.TrimSpace(os.Getenv("KONG_LICENSE_DATA")); license != "" {
-		if err := validateGatewayLicenseContent(license); err != nil {
-			return gatewayLicenseStatus{Source: "env KONG_LICENSE_DATA", Bytes: len(license)}, fmt.Errorf("env KONG_LICENSE_DATA: %w", err)
-		}
-		return gatewayLicenseStatus{Source: "env KONG_LICENSE_DATA", Bytes: len(license)}, nil
-	}
-
-	if license := strings.TrimSpace(cfg.Gateway.LicenseData); license != "" {
-		if err := validateGatewayLicenseContent(license); err != nil {
-			return gatewayLicenseStatus{Source: "koda.yaml gateway.license_data", Bytes: len(license)}, fmt.Errorf("koda.yaml gateway.license_data: %w", err)
-		}
-		return gatewayLicenseStatus{Source: "koda.yaml gateway.license_data", Bytes: len(license)}, nil
-	}
-
-	if path := strings.TrimSpace(cfg.Gateway.LicensePath); path != "" {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return gatewayLicenseStatus{Source: "koda.yaml gateway.license_path"}, fmt.Errorf("reading gateway.license_path %q: %w", path, err)
-		}
-		license := strings.TrimSpace(string(data))
-		if err := validateGatewayLicenseContent(license); err != nil {
-			return gatewayLicenseStatus{Source: fmt.Sprintf("koda.yaml gateway.license_path (%s)", path), Bytes: len(license)}, fmt.Errorf("gateway.license_path %q: %w", path, err)
-		}
-		return gatewayLicenseStatus{Source: fmt.Sprintf("koda.yaml gateway.license_path (%s)", path), Bytes: len(license)}, nil
-	}
-
-	return gatewayLicenseStatus{}, nil
-}
-
-func validateGatewayLicenseContent(license string) error {
-	trimmed := strings.TrimSpace(license)
-	if trimmed == "" {
-		return fmt.Errorf("empty license data")
-	}
-
-	var decoded any
-	if err := json.Unmarshal([]byte(trimmed), &decoded); err != nil {
-		return fmt.Errorf("invalid JSON: %w", err)
-	}
-
-	root, ok := decoded.(map[string]any)
-	if !ok {
-		return fmt.Errorf("license data must be a JSON object")
-	}
-	if _, ok := root["license"]; !ok {
-		return fmt.Errorf("missing top-level \"license\" field")
-	}
-	return nil
-}
-
-func (e *env) makeNS(kv *versions.KongVersion) runtime.Namespace {
-	return runtime.NewNamespace(e.projectPath, e.cfg.Gateway.Edition, kv.Version)
-}
-
-func (e *env) makeEnv(kv *versions.KongVersion) (*runtime.Environment, error) {
-	return runtime.NewEnvironment(e.cli, e.makeNS(kv), kv, e.cfg, e.versionsDir, e.projectPath)
-}
-
-func findVersionsDir(start string) (string, error) {
-	if dir := os.Getenv("KODA_VERSIONS_DIR"); dir != "" {
-		return dir, nil
-	}
-	dir := start
-	for {
-		candidate := filepath.Join(dir, "versions")
-		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
-			return candidate, nil
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			break
-		}
-		dir = parent
-	}
-	exe, err := os.Executable()
-	if err == nil {
-		candidate := filepath.Join(filepath.Dir(exe), "versions")
-		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
-			return candidate, nil
-		}
-	}
-	return "", fmt.Errorf("cannot find versions/ directory. Set KODA_VERSIONS_DIR or run from koda source root")
 }
 
 func sigctx() (context.Context, context.CancelFunc) {
@@ -519,24 +142,23 @@ On first run, builds the test image (Kong + busted) and caches it locally.
 To force a rebuild and refresh the exported version-specific Dockerfile,
 run 'koda build --force' first, then run 'koda up'.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			e, err := setup()
+			f := currentFlags()
+			f.UID = uid
+			appCtx, err := app.Setup(f)
 			if err != nil {
 				return err
 			}
-			if uid > 0 {
-				e.cfg.Runtime.UID = uid
-			}
-			kv, err := e.resolveVersion()
+			kv, err := appCtx.ResolveVersion()
 			if err != nil {
 				return err
 			}
-			env, err := e.makeEnv(kv)
+			env, err := appCtx.MakeEnvironment(kv)
 			if err != nil {
 				return err
 			}
 			ctx, cancel := sigctx()
 			defer cancel()
-			if err := env.Up(ctx, e.projectPath); err != nil {
+			if err := env.Up(ctx, appCtx.Config.ProjectRoot); err != nil {
 				log.ClassifyError(err)
 				return err
 			}
@@ -561,15 +183,15 @@ The test image (koda-<buildSpec>-<edition>:<kongVersion>) is built once by
 (e.g. you skipped 'koda build'), koda transparently builds it once before
 running tests so the happy path always works.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			e, err := setup()
+			appCtx, err := app.Setup(currentFlags())
 			if err != nil {
 				return err
 			}
-			kv, err := e.resolveVersion()
+			kv, err := appCtx.ResolveVersion()
 			if err != nil {
 				return err
 			}
-			env, err := e.makeEnv(kv)
+			env, err := appCtx.MakeEnvironment(kv)
 			if err != nil {
 				return err
 			}
@@ -577,7 +199,7 @@ running tests so the happy path always works.`,
 			defer cancel()
 
 			if autoUp {
-				if err := env.Up(ctx, e.projectPath); err != nil {
+				if err := env.Up(ctx, appCtx.Config.ProjectRoot); err != nil {
 					log.ClassifyError(err)
 					return err
 				}
@@ -596,7 +218,7 @@ running tests so the happy path always works.`,
 				bustedArgs = args[cmd.ArgsLenAtDash():]
 			}
 
-			if err := env.RunTests(ctx, e.projectPath, bustedArgs); err != nil {
+			if err := env.RunTests(ctx, appCtx.Config.ProjectRoot, bustedArgs); err != nil {
 				log.ClassifyError(err)
 				return err
 			}
@@ -614,15 +236,15 @@ func newDownCmd() *cobra.Command {
 		Use:   "down",
 		Short: "Stop and remove all containers and networks",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			e, err := setup()
+			appCtx, err := app.Setup(currentFlags())
 			if err != nil {
 				return err
 			}
-			kv, err := e.resolveVersion()
+			kv, err := appCtx.ResolveVersion()
 			if err != nil {
 				return err
 			}
-			env, err := e.makeEnv(kv)
+			env, err := appCtx.MakeEnvironment(kv)
 			if err != nil {
 				return err
 			}
@@ -641,21 +263,21 @@ func newShellCmd() *cobra.Command {
 		Aliases: []string{"shell"},
 		Short:   "Open an interactive bash shell inside the Kong container",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			e, err := setup()
+			appCtx, err := app.Setup(currentFlags())
 			if err != nil {
 				return err
 			}
-			kv, err := e.resolveVersion()
+			kv, err := appCtx.ResolveVersion()
 			if err != nil {
 				return err
 			}
-			env, err := e.makeEnv(kv)
+			env, err := appCtx.MakeEnvironment(kv)
 			if err != nil {
 				return err
 			}
 			ctx, cancel := sigctx()
 			defer cancel()
-			return env.Shell(ctx, e.projectPath)
+			return env.Shell(ctx, appCtx.Config.ProjectRoot)
 		},
 	}
 }
@@ -675,23 +297,23 @@ func newTailCmd() *cobra.Command {
 		Short: "Show Kong error.log or another file, directory, or glob through a temporary Kong helper container",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			e, err := setup()
+			appCtx, err := app.Setup(currentFlags())
 			if err != nil {
 				return err
 			}
-			kv, err := e.resolveVersion()
+			kv, err := appCtx.ResolveVersion()
 			if err != nil {
 				return err
 			}
-			env, err := e.makeEnv(kv)
+			env, err := appCtx.MakeEnvironment(kv)
 			if err != nil {
 				return err
 			}
 			ctx, cancel := sigctx()
 			defer cancel()
 
-			if !cmd.Flags().Changed("lines") && e.cfg.Output.ErrorLogTail > 0 {
-				lines = e.cfg.Output.ErrorLogTail
+			if !cmd.Flags().Changed("lines") && appCtx.Config.Output.ErrorLogTail > 0 {
+				lines = appCtx.Config.Output.ErrorLogTail
 			}
 
 			if service != "" {
@@ -705,7 +327,7 @@ func newTailCmd() *cobra.Command {
 				filePath = args[0]
 			}
 
-			content, err := env.TailFile(ctx, e.projectPath, filePath, lines, follow)
+			content, err := env.TailFile(ctx, appCtx.Config.ProjectRoot, filePath, lines, follow)
 			if err != nil {
 				log.Warnf("Tail failed: %v", err)
 				log.Infof("Run 'koda run' first, or use 'koda tail -f' while tests are starting")
@@ -740,7 +362,7 @@ func newMatrixCmd() *cobra.Command {
 		Use:   "run [-- busted-args...]",
 		Short: "Run tests; add --matrix for concurrent multi-version matrix",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			e, err := setup()
+			appCtx, err := app.Setup(currentFlags())
 			if err != nil {
 				return err
 			}
@@ -752,42 +374,42 @@ func newMatrixCmd() *cobra.Command {
 
 			if !matrixMode {
 				// Single version run
-				kv, err := e.resolveVersion()
+				kv, err := appCtx.ResolveVersion()
 				if err != nil {
 					return err
 				}
-				env, err := e.makeEnv(kv)
+				env, err := appCtx.MakeEnvironment(kv)
 				if err != nil {
 					return err
 				}
 				ctx, cancel := sigctx()
 				defer cancel()
-				if err := env.Up(ctx, e.projectPath); err != nil {
+				if err := env.Up(ctx, appCtx.Config.ProjectRoot); err != nil {
 					log.ClassifyError(err)
 					return err
 				}
 				defer env.Down(context.Background()) //nolint:errcheck
-				return env.RunTests(ctx, e.projectPath, bustedArgs)
+				return env.RunTests(ctx, appCtx.Config.ProjectRoot, bustedArgs)
 			}
 
 			// Matrix run
 			var kvs []*versions.KongVersion
-			if len(e.cfg.Matrix.GatewayVersions) > 0 {
-				for _, v := range e.cfg.Matrix.GatewayVersions {
-					kv, err := e.registry.Resolve(v)
+			if len(appCtx.Config.Matrix.GatewayVersions) > 0 {
+				for _, v := range appCtx.Config.Matrix.GatewayVersions {
+					kv, err := appCtx.Registry().Resolve(v)
 					if err != nil {
 						return err
 					}
 					kvs = append(kvs, kv)
 				}
 			} else {
-				kvs = e.registry.InRange(e.cfg.Compatibility.MinVersion, e.cfg.Compatibility.MaxVersion)
+				kvs = appCtx.Registry().InRange(appCtx.Config.Compatibility.MinVersion, appCtx.Config.Compatibility.MaxVersion)
 				if len(kvs) == 0 {
-					kvs = e.registry.All()
+					kvs = appCtx.Registry().All()
 				}
 			}
 
-			concurrency := e.cfg.Matrix.Concurrency
+			concurrency := appCtx.Config.Matrix.Concurrency
 			if concurrency <= 0 {
 				concurrency = 4
 			}
@@ -809,7 +431,6 @@ func newMatrixCmd() *cobra.Command {
 			var wg sync.WaitGroup
 
 			for i, kv := range kvs {
-				i, kv := i, kv
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
@@ -819,20 +440,20 @@ func newMatrixCmd() *cobra.Command {
 					start := time.Now()
 					res := log.MatrixResult{Version: kv.Version, DB: "postgres"}
 
-					env, err := e.makeEnv(kv)
+					env, err := appCtx.MakeEnvironment(kv)
 					if err != nil {
 						res.Err = err
 						results[i] = res
 						return
 					}
-					if err := env.Up(ctx, e.projectPath); err != nil {
+					if err := env.Up(ctx, appCtx.Config.ProjectRoot); err != nil {
 						res.Err = err
 						results[i] = res
 						return
 					}
 					defer env.Down(context.Background()) //nolint:errcheck
 
-					if err := env.RunTests(ctx, e.projectPath, bustedArgs); err != nil {
+					if err := env.RunTests(ctx, appCtx.Config.ProjectRoot, bustedArgs); err != nil {
 						res.Err = err
 						res.Failed = 1
 					} else {
@@ -872,14 +493,14 @@ func newDoctorCmd() *cobra.Command {
 			log.Divider()
 
 			allOK := true
-			e, setupErr := setup()
+			appCtx, setupErr := app.Setup(currentFlags())
 			var resolvedKV *versions.KongVersion
-			var licenseStatus gatewayLicenseStatus
+			var licenseStatus app.LicenseStatus
 			var licenseErr error
 
 			// 1. Docker
 			if setupErr == nil {
-				info, err := e.cli.Info(context.Background())
+				info, err := appCtx.DockerClient().Info(context.Background())
 				if err != nil {
 					log.Error("Docker daemon not reachable", "err", err)
 					allOK = false
@@ -897,13 +518,16 @@ func newDoctorCmd() *cobra.Command {
 
 			// 2. UID
 			if setupErr == nil {
-				uid := runtime.ResolveUID(&e.cfg.Runtime)
+				uid := runtime.ResolveUID(&config.RuntimeConfig{
+					UID: appCtx.Config.Runtime.UID,
+					GID: appCtx.Config.Runtime.GID,
+				})
 				log.Success("Host UID/GID detected", "uid", uid)
 			}
 
 			// 3. Version registry
 			if setupErr == nil {
-				all := e.registry.All()
+				all := appCtx.Registry().All()
 				vers := make([]string, len(all))
 				for i, kv := range all {
 					vers[i] = kv.Version
@@ -913,7 +537,7 @@ func newDoctorCmd() *cobra.Command {
 
 			// 4. Kong license
 			if setupErr == nil {
-				licenseStatus, licenseErr = inspectGatewayLicense(e.cfg)
+				licenseStatus, licenseErr = app.InspectLicense(appCtx.Config)
 				switch {
 				case licenseErr != nil:
 					log.Error("Gateway license invalid", "err", licenseErr)
@@ -927,20 +551,24 @@ func newDoctorCmd() *cobra.Command {
 
 			// 5. Config file
 			if setupErr == nil {
-				if e.configMeta.ConfigFileFound {
-					log.Success("Config file found", "path", e.configMeta.ConfigFilePath)
+				if appCtx.ConfigMeta.ConfigFileFound {
+					log.Success("Config file found", "path", appCtx.ConfigMeta.ConfigFilePath)
 				} else {
-					log.Warn("No koda.yaml found — using defaults", "path", config.ConfigPath(e.projectPath))
+					log.Warn("No koda.yaml found — using defaults", "path", config.ConfigPath(appCtx.Config.ProjectRoot))
 					log.Infof("Run 'koda init' to create one")
 				}
-				log.Info("Active config", "version", e.cfg.Gateway.Version, "edition", e.cfg.Gateway.Edition, "image", e.cfg.Gateway.Image)
+				log.Info("Active config",
+					"version", appCtx.Config.Gateway.Version,
+					"edition", appCtx.Config.Gateway.Edition,
+					"image", appCtx.Config.Gateway.Image,
+				)
 			}
 
 			// 6. Custom CA certificate
 			if setupErr == nil {
-				if strings.TrimSpace(e.cfg.Runtime.CustomCACert) == "" {
+				if strings.TrimSpace(appCtx.Config.Trust.CustomCACertPath) == "" {
 					log.Info("Custom CA certificate not configured")
-				} else if resolvedCACert, err := cacert.ResolveOptional(e.cfg.Runtime.CustomCACert); err != nil {
+				} else if resolvedCACert, err := cacert.ResolveOptional(appCtx.Config.Trust.CustomCACertPath); err != nil {
 					log.Error("Custom CA certificate invalid", "err", err)
 					allOK = false
 				} else {
@@ -954,24 +582,24 @@ func newDoctorCmd() *cobra.Command {
 
 			// 7. Assets
 			if setupErr == nil {
-				resolved, resolvedErr := e.resolveVersion()
+				resolved, resolvedErr := appCtx.ResolveVersion()
 				resolvedKV = resolved
 				if resolvedErr != nil {
 					log.Error("Could not resolve Kong version", "err", resolvedErr)
 					allOK = false
 				} else {
 					edition := assets.EditionOSS
-					if strings.EqualFold(strings.TrimSpace(e.cfg.Gateway.Edition), "enterprise") {
+					if strings.EqualFold(appCtx.Config.Gateway.Edition, "enterprise") {
 						edition = assets.EditionEnterprise
 					}
 					det := assets.DetectSource(assets.DetectInput{
-						Source:      strings.ToLower(strings.TrimSpace(e.cfg.Assets.Source)),
-						Ref:         strings.TrimSpace(e.cfg.Assets.Ref),
-						Path:        strings.TrimSpace(e.cfg.Assets.Path),
+						Source:      strings.ToLower(strings.TrimSpace(appCtx.Config.Assets.Source)),
+						Ref:         strings.TrimSpace(appCtx.Config.Assets.Ref),
+						Path:        strings.TrimSpace(appCtx.Config.Assets.Path),
 						IsDevEE:     resolvedKV.Version == versions.DevelopmentEEVersionAlias,
 						IsDevAlias:  resolvedKV.IsDevelopmentAlias(),
 						Edition:     edition,
-						ProjectPath: e.projectPath,
+						ProjectPath: appCtx.Config.ProjectRoot,
 					})
 					sourceSuffix := ""
 					if det.Source == assets.SourceLocal {
@@ -979,7 +607,7 @@ func newDoctorCmd() *cobra.Command {
 					}
 					log.Info("Assets source", "source", string(det.Source)+sourceSuffix, "reason", det.Reason)
 
-					runtimeEnv, envErr := e.makeEnv(resolvedKV)
+					runtimeEnv, envErr := appCtx.MakeEnvironment(resolvedKV)
 					if envErr != nil {
 						log.Error("Could not prepare runtime environment", "err", envErr)
 						allOK = false
@@ -993,13 +621,13 @@ func newDoctorCmd() *cobra.Command {
 			}
 
 			// 8. EE checks
-			if setupErr == nil && e.cfg.Gateway.Edition == "enterprise" {
+			if setupErr == nil && appCtx.Config.Gateway.Edition == "enterprise" {
 				var resolvedErr error
 				if resolvedKV == nil {
-					resolvedKV, resolvedErr = e.resolveVersion()
+					resolvedKV, resolvedErr = appCtx.ResolveVersion()
 				}
 				if resolvedErr == nil && resolvedKV != nil {
-					eeImg := e.cfg.Gateway.Image
+					eeImg := appCtx.Config.Gateway.Image
 					if eeImg == "" {
 						eeImg = resolvedKV.ImageRef("enterprise")
 					}
@@ -1072,33 +700,33 @@ Examples:
   koda build --dockerfile ./my-Dockerfile     # use custom Dockerfile
 	koda build --kong-version 3.7.1             # build for a specific version`, buildinfo.BuildSpec, buildinfo.BuildSpec),
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			e, err := setup()
+			appCtx, err := app.Setup(currentFlags())
 			if err != nil {
 				return err
 			}
-			kv, err := e.resolveVersion()
+			kv, err := appCtx.ResolveVersion()
 			if err != nil {
 				return err
 			}
-			runtimeEnv, err := e.makeEnv(kv)
+			runtimeEnv, err := appCtx.MakeEnvironment(kv)
 			if err != nil {
 				return err
 			}
 			effectiveNoCache := noCache || force
 
-			baseImg := e.cfg.Gateway.Image
+			baseImg := appCtx.Config.Gateway.Image
 			if baseImg == "" {
-				if !kv.HasImageForEdition(e.cfg.Gateway.Edition) {
-					return fmt.Errorf("no %s image configured for Kong %s", e.cfg.Gateway.Edition, kv.Version)
+				if !kv.HasImageForEdition(appCtx.Config.Gateway.Edition) {
+					return fmt.Errorf("no %s image configured for Kong %s", appCtx.Config.Gateway.Edition, kv.Version)
 				}
-				baseImg = kv.ImageRef(e.cfg.Gateway.Edition)
+				baseImg = kv.ImageRef(appCtx.Config.Gateway.Edition)
 			}
 
 			ctx, cancel := sigctx()
 			defer cancel()
 
 			log.Step("Pulling base image %s", baseImg)
-			if err := pullImageForBuild(ctx, e.cli, baseImg); err != nil {
+			if err := pullImageForBuild(ctx, appCtx.DockerClient(), baseImg); err != nil {
 				return fmt.Errorf("pulling base image: %w", err)
 			}
 
@@ -1113,21 +741,21 @@ Examples:
 
 			log.Info("Building test image",
 				"kong", kv.Version,
-				"edition", e.cfg.Gateway.Edition,
+				"edition", appCtx.Config.Gateway.Edition,
 				"base", baseImg,
 				"test", testImg,
 				"no-cache", effectiveNoCache,
 				"force", force,
 			)
 
-			if effectiveNoCache && builder.ImageExists(ctx, e.cli, testImg) {
+			if effectiveNoCache && builder.ImageExists(ctx, appCtx.DockerClient(), testImg) {
 				log.Step("Removing cached image %s (forced rebuild)", testImg)
-				if _, err := e.cli.ImageRemove(ctx, testImg, image.RemoveOptions{Force: true}); err != nil {
+				if _, err := appCtx.DockerClient().ImageRemove(ctx, testImg, image.RemoveOptions{Force: true}); err != nil {
 					log.Warnf("Could not remove %s: %v", testImg, err)
 				}
 			}
 
-			if err := builder.BuildTestImage(ctx, e.cli, baseImg, testImg, resolvedDockerfilePath, e.cfg.Runtime.CustomCACert, effectiveNoCache); err != nil {
+			if err := builder.BuildTestImage(ctx, appCtx.DockerClient(), baseImg, testImg, resolvedDockerfilePath, appCtx.Config.Trust.CustomCACertPath, effectiveNoCache); err != nil {
 				log.ClassifyError(err)
 				return err
 			}
