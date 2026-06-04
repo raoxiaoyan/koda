@@ -7,6 +7,7 @@ import (
 
 	dockerclient "github.com/docker/docker/client"
 
+	"github.com/kong/koda/internal/assets"
 	"github.com/kong/koda/internal/builder"
 	"github.com/kong/koda/internal/config"
 	"github.com/kong/koda/internal/log"
@@ -30,12 +31,9 @@ type Environment struct {
 	project string
 
 	testImageRef string
-	assetsDir    string // host directory materialized by internal/assets, mounted at /kong
+	assetsDir    string                // host directory materialized by internal/assets, mounted at /kong
+	assetsRes    assets.AssetsResolution // pre-computed assets decision from internal/app
 	trust        trust.TrustResolution
-
-	// revisionLabelFn reads org.opencontainers.image.revision from an image.
-	// Defaults to imageRevisionLabel; overridable in tests to avoid Docker calls.
-	revisionLabelFn func(ctx context.Context, cli *dockerclient.Client, ref string) (string, error)
 }
 
 const defaultKongPrefix = "/kong/servroot"
@@ -50,22 +48,23 @@ func NewEnvironment(
 	versionsDir string,
 	projectPath string,
 	trustRes trust.TrustResolution,
+	assetsRes assets.AssetsResolution,
 ) (*Environment, error) {
 	timeout, err := time.ParseDuration(cfg.Runtime.HealthTimeout)
 	if err != nil {
 		timeout = 120 * time.Second
 	}
 	return &Environment{
-		cli:             cli,
-		ns:              ns,
-		kv:              kv,
-		cfg:             cfg,
-		uid:             ResolveUID(&cfg.Runtime),
-		timeout:         timeout,
-		versionsDir:     versionsDir,
-		project:         projectPath,
-		trust:           trustRes,
-		revisionLabelFn: imageRevisionLabel,
+		cli:         cli,
+		ns:          ns,
+		kv:          kv,
+		cfg:         cfg,
+		uid:         ResolveUID(&cfg.Runtime),
+		timeout:     timeout,
+		versionsDir: versionsDir,
+		project:     projectPath,
+		trust:       trustRes,
+		assetsRes:   assetsRes,
 	}, nil
 }
 

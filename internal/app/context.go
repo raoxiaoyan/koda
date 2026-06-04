@@ -131,14 +131,20 @@ func (c *Context) ResolveVersion() (*versions.KongVersion, error) {
 }
 
 // MakeEnvironment constructs a runtime.Environment for the given Kong version.
+// It calls ResolveAssets to compute the final assets decision (including dev
+// image ref auto-pinning) before passing a pre-computed AssetsResolution to
+// the runtime, so the environment executes a spec rather than re-detecting.
 //
-// This method contains a temporary bridge (toProjectConfig) that will be
-// replaced in PR 3 when runtime.NewEnvironment is updated to accept RuntimeSpec
-// directly instead of *config.ProjectConfig.
-func (c *Context) MakeEnvironment(kv *versions.KongVersion) (*runtime.Environment, error) {
+// The toProjectConfig bridge is still used for fields not yet migrated to specs;
+// it will shrink further in PR 4 when RuntimeSpec is introduced.
+func (c *Context) MakeEnvironment(ctx context.Context, kv *versions.KongVersion) (*runtime.Environment, error) {
 	ns := runtime.NewNamespace(c.Config.ProjectRoot, c.Config.Gateway.Edition, kv.Version)
 	cfg := c.toProjectConfig()
-	return runtime.NewEnvironment(c.cli, ns, kv, cfg, c.versionsDir, c.Config.ProjectRoot, c.Trust)
+	assetsRes, err := c.ResolveAssets(ctx, kv)
+	if err != nil {
+		return nil, fmt.Errorf("resolving assets: %w", err)
+	}
+	return runtime.NewEnvironment(c.cli, ns, kv, cfg, c.versionsDir, c.Config.ProjectRoot, c.Trust, assetsRes)
 }
 
 // toProjectConfig converts ResolvedConfig back to *config.ProjectConfig for
@@ -157,12 +163,11 @@ func (c *Context) toProjectConfig() *config.ProjectConfig {
 	cfg.Gateway.LicenseData = rc.Gateway.LicenseData
 	cfg.Gateway.TargetArch = rc.Gateway.TargetArch
 
-	cfg.Assets.Source = rc.Assets.Source
-	cfg.Assets.Ref = rc.Assets.Ref
-	cfg.Assets.Path = rc.Assets.Path
+	// Assets fields omitted: runtime receives AssetsResolution directly via
+	// MakeEnvironment and no longer reads cfg.Assets.*.
 
-	// custom_ca_cert: write the already-resolved absolute path so that
-	// runtime.resolveCustomCACert sees a stable value and does not re-mutate it.
+	// custom_ca_cert: kept for any remaining cfg readers; trust decisions are
+	// made via the TrustResolution passed to NewEnvironment.
 	cfg.Runtime.CustomCACert = rc.Trust.CustomCACertPath
 	cfg.Runtime.Insecure = rc.Trust.Insecure
 	cfg.Runtime.UID = rc.Runtime.UID

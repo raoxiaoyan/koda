@@ -152,12 +152,12 @@ run 'koda build --force' first, then run 'koda up'.`,
 			if err != nil {
 				return err
 			}
-			env, err := appCtx.MakeEnvironment(kv)
+			ctx, cancel := sigctx()
+			defer cancel()
+			env, err := appCtx.MakeEnvironment(ctx, kv)
 			if err != nil {
 				return err
 			}
-			ctx, cancel := sigctx()
-			defer cancel()
 			if err := env.Up(ctx, appCtx.Config.ProjectRoot); err != nil {
 				log.ClassifyError(err)
 				return err
@@ -191,12 +191,12 @@ running tests so the happy path always works.`,
 			if err != nil {
 				return err
 			}
-			env, err := appCtx.MakeEnvironment(kv)
+			ctx, cancel := sigctx()
+			defer cancel()
+			env, err := appCtx.MakeEnvironment(ctx, kv)
 			if err != nil {
 				return err
 			}
-			ctx, cancel := sigctx()
-			defer cancel()
 
 			if autoUp {
 				if err := env.Up(ctx, appCtx.Config.ProjectRoot); err != nil {
@@ -244,12 +244,12 @@ func newDownCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			env, err := appCtx.MakeEnvironment(kv)
+			ctx, cancel := sigctx()
+			defer cancel()
+			env, err := appCtx.MakeEnvironment(ctx, kv)
 			if err != nil {
 				return err
 			}
-			ctx, cancel := sigctx()
-			defer cancel()
 			return env.Down(ctx)
 		},
 	}
@@ -271,12 +271,12 @@ func newShellCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			env, err := appCtx.MakeEnvironment(kv)
+			ctx, cancel := sigctx()
+			defer cancel()
+			env, err := appCtx.MakeEnvironment(ctx, kv)
 			if err != nil {
 				return err
 			}
-			ctx, cancel := sigctx()
-			defer cancel()
 			return env.Shell(ctx, appCtx.Config.ProjectRoot)
 		},
 	}
@@ -305,12 +305,12 @@ func newTailCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			env, err := appCtx.MakeEnvironment(kv)
+			ctx, cancel := sigctx()
+			defer cancel()
+			env, err := appCtx.MakeEnvironment(ctx, kv)
 			if err != nil {
 				return err
 			}
-			ctx, cancel := sigctx()
-			defer cancel()
 
 			if !cmd.Flags().Changed("lines") && appCtx.Config.Output.ErrorLogTail > 0 {
 				lines = appCtx.Config.Output.ErrorLogTail
@@ -378,12 +378,12 @@ func newMatrixCmd() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				env, err := appCtx.MakeEnvironment(kv)
+				ctx, cancel := sigctx()
+				defer cancel()
+				env, err := appCtx.MakeEnvironment(ctx, kv)
 				if err != nil {
 					return err
 				}
-				ctx, cancel := sigctx()
-				defer cancel()
 				if err := env.Up(ctx, appCtx.Config.ProjectRoot); err != nil {
 					log.ClassifyError(err)
 					return err
@@ -440,7 +440,7 @@ func newMatrixCmd() *cobra.Command {
 					start := time.Now()
 					res := log.MatrixResult{Version: kv.Version, DB: "postgres"}
 
-					env, err := appCtx.MakeEnvironment(kv)
+					env, err := appCtx.MakeEnvironment(ctx, kv)
 					if err != nil {
 						res.Err = err
 						results[i] = res
@@ -604,7 +604,7 @@ func newDoctorCmd() *cobra.Command {
 					}
 					log.Info("Assets source", "source", string(det.Source)+sourceSuffix, "reason", det.Reason)
 
-					runtimeEnv, envErr := appCtx.MakeEnvironment(resolvedKV)
+					runtimeEnv, envErr := appCtx.MakeEnvironment(context.Background(), resolvedKV)
 					if envErr != nil {
 						log.Error("Could not prepare runtime environment", "err", envErr)
 						allOK = false
@@ -705,7 +705,9 @@ Examples:
 			if err != nil {
 				return err
 			}
-			runtimeEnv, err := appCtx.MakeEnvironment(kv)
+			ctx, cancel := sigctx()
+			defer cancel()
+			runtimeEnv, err := appCtx.MakeEnvironment(ctx, kv)
 			if err != nil {
 				return err
 			}
@@ -718,9 +720,6 @@ Examples:
 				}
 				baseImg = kv.ImageRef(appCtx.Config.Gateway.Edition)
 			}
-
-			ctx, cancel := sigctx()
-			defer cancel()
 
 			log.Step("Pulling base image %s", baseImg)
 			if err := pullImageForBuild(ctx, appCtx.DockerClient(), baseImg); err != nil {
