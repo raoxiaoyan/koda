@@ -16,10 +16,16 @@ import (
 
 )
 
-func (e *Environment) removeContainer(ctx context.Context, name string) error {
+// removeContainer is a package-level helper so narrow executors can stop and
+// remove a container without holding a full *Environment.
+func removeContainer(ctx context.Context, cli *dockerclient.Client, name string) error {
 	timeout := 5
-	e.cli.ContainerStop(ctx, name, container.StopOptions{Timeout: &timeout}) //nolint:errcheck
-	return e.cli.ContainerRemove(ctx, name, container.RemoveOptions{Force: true})
+	cli.ContainerStop(ctx, name, container.StopOptions{Timeout: &timeout}) //nolint:errcheck
+	return cli.ContainerRemove(ctx, name, container.RemoveOptions{Force: true})
+}
+
+func (e *Environment) removeContainer(ctx context.Context, name string) error {
+	return removeContainer(ctx, e.cli, name)
 }
 
 func (e *Environment) removeNamespaceContainers(ctx context.Context) ([]string, error) {
@@ -126,10 +132,11 @@ func matchingNamespaceContainerName(names []string, prefix string) (string, bool
 	return "", false
 }
 
-func (e *Environment) fetchContainerLogs(containerID string) string {
+// fetchContainerLogs is a package-level helper for narrow executors.
+func fetchContainerLogs(cli *dockerclient.Client, containerID string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	reader, err := e.cli.ContainerLogs(ctx, containerID, container.LogsOptions{
+	reader, err := cli.ContainerLogs(ctx, containerID, container.LogsOptions{
 		ShowStdout: true, ShowStderr: true, Tail: "100",
 	})
 	if err != nil {
@@ -143,6 +150,10 @@ func (e *Environment) fetchContainerLogs(containerID string) string {
 		return "(container produced no output)"
 	}
 	return out
+}
+
+func (e *Environment) fetchContainerLogs(containerID string) string {
+	return fetchContainerLogs(e.cli, containerID)
 }
 
 // ListRunningEnvironments lists all koda-managed containers.

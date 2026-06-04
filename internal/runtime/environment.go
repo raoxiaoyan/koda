@@ -33,6 +33,8 @@ type Environment struct {
 	assetsDir    string                  // host directory materialized by internal/assets, mounted at /kong
 	assetsRes    assets.AssetsResolution // pre-computed assets decision from internal/app
 	trust        trust.TrustResolution
+
+	vol VolumeExecutor // manages servroot volume lifecycle
 }
 
 const defaultKongPrefix = "/kong/servroot"
@@ -53,17 +55,23 @@ func NewEnvironment(
 	if d, err := time.ParseDuration(spec.HealthTimeout); err == nil {
 		timeout = d
 	}
+	testImageRef := ""
+	if kv != nil {
+		testImageRef = builder.TestImageTag(spec.Edition, kv.Version)
+	}
 	return &Environment{
-		cli:         cli,
-		ns:          ns,
-		kv:          kv,
-		spec:        spec,
-		uid:         ResolveUID(spec.UID, spec.GID),
-		timeout:     timeout,
-		versionsDir: versionsDir,
-		project:     projectPath,
-		trust:       trustRes,
-		assetsRes:   assetsRes,
+		cli:          cli,
+		ns:           ns,
+		kv:           kv,
+		spec:         spec,
+		uid:          ResolveUID(spec.UID, spec.GID),
+		timeout:      timeout,
+		versionsDir:  versionsDir,
+		project:      projectPath,
+		trust:        trustRes,
+		assetsRes:    assetsRes,
+		testImageRef: testImageRef,
+		vol:          NewVolumeExecutor(cli, ns, testImageRef),
 	}, nil
 }
 
