@@ -1,39 +1,31 @@
 package main
 
 import (
-	"context"
-	"errors"
-	"strings"
 	"testing"
 )
 
-type stubBuildAssetsValidator struct {
-	called bool
-	err    error
-}
+// validateAssetsForBuild and warnInvalidAssetsForBuild were moved into
+// BuildExecutionPlan.Execute in internal/app/build.go (PR5). The behaviour is
+// now tested via internal/app/build_test.go.
 
-func (s *stubBuildAssetsValidator) PrepareAssets(_ context.Context) error {
-	s.called = true
-	return s.err
-}
+func TestCurrentFlagsHonourGlobalVars(t *testing.T) {
+	flagKongVersion = "3.9.0"
+	flagEdition = "oss"
+	flagProject = "/tmp/test-plugin"
+	defer func() {
+		flagKongVersion = ""
+		flagEdition = ""
+		flagProject = ""
+	}()
 
-func TestValidateAssetsForBuildCallsPrepareAssets(t *testing.T) {
-	stub := &stubBuildAssetsValidator{}
-	if err := validateAssetsForBuild(context.Background(), stub); err != nil {
-		t.Fatalf("validateAssetsForBuild: %v", err)
+	f := currentFlags()
+	if f.KongVersion != "3.9.0" {
+		t.Errorf("KongVersion = %q, want 3.9.0", f.KongVersion)
 	}
-	if !stub.called {
-		t.Fatal("expected PrepareAssets to be called")
+	if f.Edition != "oss" {
+		t.Errorf("Edition = %q, want oss", f.Edition)
 	}
-}
-
-func TestValidateAssetsForBuildWrapsError(t *testing.T) {
-	stub := &stubBuildAssetsValidator{err: errors.New("download kong-pongo 3.9.1.x: status 404 Not Found")}
-	err := validateAssetsForBuild(context.Background(), stub)
-	if err == nil {
-		t.Fatal("expected validateAssetsForBuild to fail")
-	}
-	if !strings.Contains(err.Error(), "validating test assets") {
-		t.Fatalf("expected wrapped error, got %v", err)
+	if f.Project != "/tmp/test-plugin" {
+		t.Errorf("Project = %q, want /tmp/test-plugin", f.Project)
 	}
 }
