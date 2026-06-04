@@ -34,7 +34,9 @@ type Environment struct {
 	assetsRes    assets.AssetsResolution // pre-computed assets decision from internal/app
 	trust        trust.TrustResolution
 
-	vol VolumeExecutor // manages servroot volume lifecycle
+	vol VolumeExecutor    // manages servroot volume lifecycle
+	svc ServiceExecutor   // manages postgres and compose service lifecycle
+	op  OperationExecutor // executes test / shell / tail operations
 }
 
 const defaultKongPrefix = "/kong/servroot"
@@ -59,6 +61,9 @@ func NewEnvironment(
 	if kv != nil {
 		testImageRef = builder.TestImageTag(spec.Edition, kv.Version)
 	}
+	vol := NewVolumeExecutor(cli, ns, testImageRef)
+	svc := NewServiceExecutor(cli, ns, kv, spec, trustRes, testImageRef, vol)
+	op := NewOperationExecutor(cli, ns, kv, spec, trustRes, testImageRef, vol)
 	return &Environment{
 		cli:          cli,
 		ns:           ns,
@@ -71,7 +76,9 @@ func NewEnvironment(
 		trust:        trustRes,
 		assetsRes:    assetsRes,
 		testImageRef: testImageRef,
-		vol:          NewVolumeExecutor(cli, ns, testImageRef),
+		vol:          vol,
+		svc:          svc,
+		op:           op,
 	}, nil
 }
 

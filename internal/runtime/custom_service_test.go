@@ -20,7 +20,7 @@ func TestExpandCustomServiceValueUsesProjectPathForKodaProject(t *testing.T) {
 
 func TestCustomComposeSpecInjectsNamespaceNetworkByDefault(t *testing.T) {
 	namespaceBase := "koda-" + buildinfo.BuildSpec + "-6888bb17-ce-3.9.0"
-	env := &Environment{
+	svc := ServiceExecutor{
 		ns: Namespace{Base: namespaceBase},
 		spec: RuntimeSpec{
 			CustomCompose: map[string]any{
@@ -31,7 +31,7 @@ func TestCustomComposeSpecInjectsNamespaceNetworkByDefault(t *testing.T) {
 		},
 	}
 
-	spec, err := env.customComposeSpec("/tmp/plugin")
+	spec, err := svc.customComposeSpec("/tmp/plugin")
 	if err != nil {
 		t.Fatalf("customComposeSpec: %v", err)
 	}
@@ -60,14 +60,14 @@ func TestCustomComposeSpecInjectsNamespaceNetworkByDefault(t *testing.T) {
 
 func TestComposeProjectNameSanitizesNamespace(t *testing.T) {
 	namespaceBase := "koda-" + buildinfo.BuildSpec + "-6888bb17-ce-3.9.0"
-	env := &Environment{ns: Namespace{Base: strings.ToUpper(namespaceBase)}}
-	if got, want := env.composeProjectName(), strings.ReplaceAll(namespaceBase, ".", "-"); got != want {
+	svc := ServiceExecutor{ns: Namespace{Base: strings.ToUpper(namespaceBase)}}
+	if got, want := svc.composeProjectName(), strings.ReplaceAll(namespaceBase, ".", "-"); got != want {
 		t.Fatalf("expected %q, got %q", want, got)
 	}
 }
 
 func TestCustomComposeSpecExpandsConfiguredNetworks(t *testing.T) {
-	env := &Environment{
+	svc := ServiceExecutor{
 		ns: Namespace{Base: "koda-ns"},
 		spec: RuntimeSpec{
 			CustomCompose: map[string]any{
@@ -79,7 +79,7 @@ func TestCustomComposeSpecExpandsConfiguredNetworks(t *testing.T) {
 		},
 	}
 
-	spec, err := env.customComposeSpec("/tmp/plugin")
+	spec, err := svc.customComposeSpec("/tmp/plugin")
 	if err != nil {
 		t.Fatalf("customComposeSpec: %v", err)
 	}

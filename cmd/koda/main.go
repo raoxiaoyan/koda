@@ -387,6 +387,23 @@ func newMatrixCmd() *cobra.Command {
 	return matrixCmd
 }
 
+// matrixResultsToLog converts matrix.Result values to log.MatrixResult so the
+// existing log.PrintMatrixSummary renderer can be reused unchanged.
+func matrixResultsToLog(results []matrix.Result) []log.MatrixResult {
+	out := make([]log.MatrixResult, len(results))
+	for i, r := range results {
+		out[i] = log.MatrixResult{
+			Version: r.Version,
+			DB:      r.DB,
+			Passed:  r.Passed,
+			Failed:  r.Failed,
+			Elapsed: r.Elapsed,
+			Err:     r.Err,
+		}
+	}
+	return out
+}
+
 // ── koda doctor ──────────────────────────────────────────────────────────────
 
 func newDoctorCmd() *cobra.Command {
@@ -566,23 +583,6 @@ output:
 			return nil
 		},
 	}
-}
-
-// matrixResultsToLog converts matrix.Result values to log.MatrixResult so the
-// existing log.PrintMatrixSummary renderer can be reused unchanged.
-func matrixResultsToLog(results []matrix.Result) []log.MatrixResult {
-	out := make([]log.MatrixResult, len(results))
-	for i, r := range results {
-		out[i] = log.MatrixResult{
-			Version: r.Version,
-			DB:      r.DB,
-			Passed:  r.Passed,
-			Failed:  r.Failed,
-			Elapsed: r.Elapsed,
-			Err:     r.Err,
-		}
-	}
-	return out
 }
 
 // ── koda version ─────────────────────────────────────────────────────────────

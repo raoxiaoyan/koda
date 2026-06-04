@@ -13,6 +13,8 @@ import (
 
 	"github.com/kong/koda/internal/builder"
 	"github.com/kong/koda/internal/log"
+	"github.com/kong/koda/internal/trust"
+	"github.com/kong/koda/internal/versions"
 )
 
 // ensureDockerfile finds the version-specific Dockerfile or exports the embedded one.
@@ -123,7 +125,10 @@ func (e *Environment) pullImage(ctx context.Context, ref string) error {
 	return pullImage(ctx, e.cli, ref)
 }
 
-func (e *Environment) kongMounts(projectPath string, pluginReadOnly bool) []mount.Mount {
+// kongMountsFrom assembles the Docker mount list for a Kong test/shell container.
+// It is a package-level function so narrow executors can build mounts without
+// holding a full *Environment.
+func kongMountsFrom(projectPath string, pluginReadOnly bool, assetsDir, assetsVolumeName, volumeName string, tr trust.TrustResolution) []mount.Mount {
 	mounts := []mount.Mount{
 		{
 			Type:     mount.TypeBind,
@@ -133,7 +138,7 @@ func (e *Environment) kongMounts(projectPath string, pluginReadOnly bool) []moun
 		},
 		{
 			Type:   mount.TypeVolume,
-			Source: e.runtimeVolumeName(),
+			Source: volumeName,
 			Target: defaultKongPrefix,
 		},
 	}
@@ -143,11 +148,11 @@ func (e *Environment) kongMounts(projectPath string, pluginReadOnly bool) []moun
 	// fetched. The source cache stays on the host, but containers consume a
 	// Docker-managed volume populated over the API so remote/VM daemons such as
 	// Colima do not need direct access to the cache path.
-	if e.assetsDir != "" {
-		log.Debugf("Mounting test assets volume %s", e.assetsVolumeName())
+	if assetsDir != "" {
+		log.Debugf("Mounting test assets volume %s", assetsVolumeName)
 		mounts = append(mounts, mount.Mount{
 			Type:     mount.TypeVolume,
-			Source:   e.assetsVolumeName(),
+			Source:   assetsVolumeName,
 			Target:   "/kong",
 			ReadOnly: true,
 		})
@@ -156,12 +161,12 @@ func (e *Environment) kongMounts(projectPath string, pluginReadOnly bool) []moun
 	}
 
 	// Mount custom CA certificate if provided.
-	if e.trust.Run.Enabled {
-		log.Debugf("Mounting custom CA certificate %s", e.trust.Run.HostPath)
+	if tr.Run.Enabled {
+		log.Debugf("Mounting custom CA certificate %s", tr.Run.HostPath)
 		mounts = append(mounts, mount.Mount{
 			Type:     mount.TypeBind,
-			Source:   e.trust.Run.HostPath,
-			Target:   e.trust.Run.MountPath,
+			Source:   tr.Run.HostPath,
+			Target:   tr.Run.MountPath,
 			ReadOnly: true,
 		})
 	}
@@ -169,27 +174,26 @@ func (e *Environment) kongMounts(projectPath string, pluginReadOnly bool) []moun
 	return mounts
 }
 
-// buildKongEnv assembles all KONG_* env vars.
-// Priority: version defaults < user config < required DB config < sidecarEnv
-func (e *Environment) buildKongEnv(sidecarEnv map[string]string) []string {
+func (e *Environment) kongMounts(projectPath string, pluginReadOnly bool) []mount.Mount {
+	return kongMountsFrom(projectPath, pluginReadOnly, e.assetsDir, e.assetsVolumeName(), e.runtimeVolumeName(), e.trust)
+}
+
+// buildKongEnv assembles all KONG_* env vars for a Kong container.
+// Priority: version defaults < user config < required DB config < sidecarEnv.
+// Package-level so narrow executors can call it without a full *Environment.
+func buildKongEnv(spec RuntimeSpec, kv *versions.KongVersion, tr trust.TrustResolution, sidecarEnv map[string]string) []string {
 	env := map[string]string{}
 
-	// Version-level defaults
-	for k, v := range e.kv.Env.Defaults {
+	for k, v := range kv.Env.Defaults {
 		env[k] = v
 	}
-
-	// User config
-	for k, v := range e.spec.KongEnvOverrides {
+	for k, v := range spec.KongEnvOverrides {
 		env[k] = v
 	}
-
-	// Sidecar env (Go/Python/JS plugin servers)
 	for k, v := range sidecarEnv {
 		env[k] = v
 	}
 
-	// Required DB config — fixed alias, never dynamic hostname
 	env["KONG_DATABASE"] = "postgres"
 	env["KONG_PG_HOST"] = "postgres"
 	env["KONG_PG_PORT"] = "5432"
@@ -199,15 +203,12 @@ func (e *Environment) buildKongEnv(sidecarEnv map[string]string) []string {
 	env["KONG_PREFIX"] = defaultKongPrefix
 	env["KONG_TEST_PREFIX"] = defaultKongPrefix
 
-	// Kong test helpers prefer KONG_TEST_* in some flows.
-	// Keep them aligned with runtime DB settings to avoid fallback to localhost.
 	env["KONG_TEST_PG_HOST"] = env["KONG_PG_HOST"]
 	env["KONG_TEST_PG_PORT"] = env["KONG_PG_PORT"]
 	env["KONG_TEST_PG_USER"] = env["KONG_PG_USER"]
 	env["KONG_TEST_PG_PASSWORD"] = env["KONG_PG_PASSWORD"]
 	env["KONG_TEST_PG_DATABASE"] = env["KONG_PG_DATABASE"]
 
-	// Plugin path
 	env["KONG_LUA_PACKAGE_PATH"] = strings.Join([]string{
 		"/custom-plugin/?.lua",
 		"/custom-plugin/?/init.lua",
@@ -220,42 +221,39 @@ func (e *Environment) buildKongEnv(sidecarEnv map[string]string) []string {
 		";;",
 	}, ";")
 
-	// Auto-set KONG_PLUGINS from declared plugins
-	if e.spec.KongPlugins != "" {
-		env["KONG_PLUGINS"] = e.spec.KongPlugins
+	if spec.KongPlugins != "" {
+		env["KONG_PLUGINS"] = spec.KongPlugins
 	}
 
-	// Enterprise license priority: environment variable > koda.yaml license_data > license_path file.
 	license := os.Getenv("KONG_LICENSE_DATA")
 	if license != "" {
 		log.Debugf("License: from env KONG_LICENSE_DATA (%d bytes)", len(license))
 	}
-	if license == "" && e.spec.LicenseData != "" {
-		license = e.spec.LicenseData
+	if license == "" && spec.LicenseData != "" {
+		license = spec.LicenseData
 		log.Debugf("License: from koda.yaml gateway.license_data (%d bytes)", len(license))
 	}
-	if license == "" && e.spec.LicensePath != "" {
-		if data, err := os.ReadFile(e.spec.LicensePath); err == nil {
+	if license == "" && spec.LicensePath != "" {
+		if data, err := os.ReadFile(spec.LicensePath); err == nil {
 			license = strings.TrimSpace(string(data))
-			log.Debugf("License: from file %s (%d bytes)", e.spec.LicensePath, len(license))
+			log.Debugf("License: from file %s (%d bytes)", spec.LicensePath, len(license))
 		} else {
-			log.Warnf("Cannot read license_path %q: %v", e.spec.LicensePath, err)
+			log.Warnf("Cannot read license_path %q: %v", spec.LicensePath, err)
 		}
 	}
 	if license != "" {
 		env["KONG_LICENSE_DATA"] = license
 		env["KONG_TEST_LICENSE_DATA"] = license
-	} else if e.spec.Edition == "enterprise" {
+	} else if spec.Edition == "enterprise" {
 		log.Warnf("KONG_LICENSE_DATA is empty — EE features will not work")
 		log.Warnf("Set via: env KONG_LICENSE_DATA, koda.yaml gateway.license_data, or gateway.license_path")
 	}
 
-	// Custom CA certificate: set environment variables to point to mounted certificate
-	if e.trust.Run.Enabled {
-		for k, v := range e.trust.Run.Env {
+	if tr.Run.Enabled {
+		for k, v := range tr.Run.Env {
 			env[k] = v
 		}
-		log.Debugf("Custom CA certificate configured at %s", e.trust.Run.MountPath)
+		log.Debugf("Custom CA certificate configured at %s", tr.Run.MountPath)
 	}
 
 	result := make([]string, 0, len(env))
@@ -265,25 +263,33 @@ func (e *Environment) buildKongEnv(sidecarEnv map[string]string) []string {
 	return result
 }
 
-func (e *Environment) checkDeprecatedEnv() {
-	for _, dep := range e.kv.Env.Deprecated {
-		if _, set := e.spec.KongEnvOverrides[dep.Name]; set {
+func (e *Environment) buildKongEnv(sidecarEnv map[string]string) []string {
+	return buildKongEnv(e.spec, e.kv, e.trust, sidecarEnv)
+}
+
+// checkDeprecatedEnv warns when spec uses deprecated KONG_* variable names.
+// Package-level so OperationExecutor can call it without a full *Environment.
+func checkDeprecatedEnv(spec RuntimeSpec, kv *versions.KongVersion) {
+	for _, dep := range kv.Env.Deprecated {
+		if _, set := spec.KongEnvOverrides[dep.Name]; set {
 			log.Warnf("ENV %q deprecated since Kong %s: %s (use: %s)",
 				dep.Name, dep.Since, dep.Message, dep.Replacement)
 		}
 	}
 }
 
-func (e *Environment) checkEEPrereqs() error {
+
+// checkEEPrereqs verifies that the required EE inputs are present.
+// Package-level so it can be called from Up() or any executor.
+func checkEEPrereqs(spec RuntimeSpec, kv *versions.KongVersion) error {
 	var errs []string
 
-	// Check the license across the three supported sources in priority order.
 	license := os.Getenv("KONG_LICENSE_DATA")
 	if license == "" {
-		license = e.spec.LicenseData
+		license = spec.LicenseData
 	}
-	if license == "" && e.spec.LicensePath != "" {
-		if data, err := os.ReadFile(e.spec.LicensePath); err == nil {
+	if license == "" && spec.LicensePath != "" {
+		if data, err := os.ReadFile(spec.LicensePath); err == nil {
 			license = strings.TrimSpace(string(data))
 		}
 	}
@@ -294,8 +300,8 @@ func (e *Environment) checkEEPrereqs() error {
 			"    koda.yaml: gateway.license_path: ./license.json")
 	}
 
-	if e.spec.BaseImage == "" {
-		errs = append(errs, fmt.Sprintf("no EE image configured for Kong %s", e.kv.Version))
+	if spec.BaseImage == "" {
+		errs = append(errs, fmt.Sprintf("no EE image configured for Kong %s", kv.Version))
 	}
 
 	if len(errs) > 0 {
@@ -307,4 +313,6 @@ func (e *Environment) checkEEPrereqs() error {
 	}
 	return nil
 }
+
+func (e *Environment) checkEEPrereqs() error { return checkEEPrereqs(e.spec, e.kv) }
 
