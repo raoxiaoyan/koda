@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"os/user"
 	"strconv"
-
-	"github.com/kong/koda/internal/config"
 )
 
 // ResolvedUID holds the user/group IDs for container injection.
@@ -23,25 +21,24 @@ func (r ResolvedUID) String() string {
 // Kong containers MUST NOT use host UID — they run as the internal 'kong' user
 // to have write access to /usr/local/kong/logs etc.
 // Plugin source is mounted read-only so UID mismatch is irrelevant.
-func ResolveUID(cfg *config.RuntimeConfig) ResolvedUID {
-	if cfg.UID > 0 {
-		gid := cfg.GID
+func ResolveUID(uid, gid int) ResolvedUID {
+	if uid > 0 {
 		if gid == 0 {
-			gid = cfg.UID
+			gid = uid
 		}
-		return ResolvedUID{UID: cfg.UID, GID: gid}
+		return ResolvedUID{UID: uid, GID: gid}
 	}
 	u, err := user.Current()
 	if err != nil {
 		return ResolvedUID{UID: 1000, GID: 1000}
 	}
-	uid, err := strconv.Atoi(u.Uid)
+	detectedUID, err := strconv.Atoi(u.Uid)
 	if err != nil {
 		return ResolvedUID{UID: 1000, GID: 1000}
 	}
-	gid, err := strconv.Atoi(u.Gid)
+	detectedGID, err := strconv.Atoi(u.Gid)
 	if err != nil {
-		gid = uid
+		detectedGID = detectedUID
 	}
-	return ResolvedUID{UID: uid, GID: gid}
+	return ResolvedUID{UID: detectedUID, GID: detectedGID}
 }

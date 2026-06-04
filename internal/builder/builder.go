@@ -120,29 +120,28 @@ func ImageExists(ctx context.Context, cli *dockerclient.Client, imageRef string)
 }
 
 // EnsureTestImage builds the test image if it is not already cached locally.
-// dockerfilePath: "" means use the embedded Dockerfile.
-func EnsureTestImage(ctx context.Context, cli *dockerclient.Client, baseImage, testImage, dockerfilePath string, trustSpec trust.BuildTrustSpec) error {
-	if ImageExists(ctx, cli, testImage) {
-		matches, err := imageMatchesTrustSpec(ctx, cli, testImage, trustSpec)
+func EnsureTestImage(ctx context.Context, cli *dockerclient.Client, spec ImageSpec) error {
+	if ImageExists(ctx, cli, spec.TestImage) {
+		matches, err := imageMatchesTrustSpec(ctx, cli, spec.TestImage, spec.Trust)
 		if err == nil && matches {
-			log.Debugf("Test image %s found in local cache", testImage)
+			log.Debugf("Test image %s found in local cache", spec.TestImage)
 			return nil
 		}
 		if err != nil {
-			log.Warnf("Could not inspect custom CA metadata for %s, rebuilding: %v", testImage, err)
+			log.Warnf("Could not inspect custom CA metadata for %s, rebuilding: %v", spec.TestImage, err)
 		} else {
-			log.Step("Rebuilding test image %s because the configured custom CA certificate changed", testImage)
+			log.Step("Rebuilding test image %s because the configured custom CA certificate changed", spec.TestImage)
 		}
 	} else {
-		log.Step("Building test image %s (runs once, then cached)", testImage)
+		log.Step("Building test image %s (runs once, then cached)", spec.TestImage)
 	}
 
-	return buildImage(ctx, cli, baseImage, testImage, dockerfilePath, trustSpec, false)
+	return buildImage(ctx, cli, spec.BaseImage, spec.TestImage, spec.DockerfilePath, spec.Trust, false)
 }
 
 // BuildTestImage forces a (re)build of the test image. Called by `koda build`.
-func BuildTestImage(ctx context.Context, cli *dockerclient.Client, baseImage, testImage, dockerfilePath string, trustSpec trust.BuildTrustSpec, noCache bool) error {
-	return buildImage(ctx, cli, baseImage, testImage, dockerfilePath, trustSpec, noCache)
+func BuildTestImage(ctx context.Context, cli *dockerclient.Client, spec ImageSpec, noCache bool) error {
+	return buildImage(ctx, cli, spec.BaseImage, spec.TestImage, spec.DockerfilePath, spec.Trust, noCache)
 }
 
 // ResolveImageVersion executes `kong version` inside the image and returns the

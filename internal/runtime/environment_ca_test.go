@@ -14,7 +14,6 @@ import (
 
 	"github.com/docker/docker/api/types/mount"
 	"github.com/kong/koda/internal/cacert"
-	"github.com/kong/koda/internal/config"
 	"github.com/kong/koda/internal/trust"
 	"github.com/kong/koda/internal/versions"
 )
@@ -27,7 +26,6 @@ func TestKongMountsIncludesCustomCACert(t *testing.T) {
 	}
 
 	e := &Environment{
-		cfg: &config.ProjectConfig{},
 		trust: trust.TrustResolution{
 			Run: trust.RuntimeTrustSpec{
 				Enabled:   true,
@@ -60,7 +58,6 @@ func TestKongMountsIncludesCustomCACert(t *testing.T) {
 
 func TestKongMountsSkipsCAMountWhenNotConfigured(t *testing.T) {
 	e := &Environment{
-		cfg:   &config.ProjectConfig{},
 		trust: trust.TrustResolution{}, // Enabled=false
 	}
 
@@ -83,10 +80,8 @@ func TestBuildKongEnvIncludesCAEnvVars(t *testing.T) {
 	}
 
 	e := &Environment{
-		cfg: &config.ProjectConfig{
-			KongConfig: config.KongEnvConfig{Env: make(map[string]string)},
-		},
-		kv: kv,
+		spec: RuntimeSpec{KongEnvOverrides: make(map[string]string)},
+		kv:   kv,
 		trust: trust.TrustResolution{
 			Run: trust.RuntimeTrustSpec{
 				Enabled:   true,
@@ -112,9 +107,7 @@ func TestBuildKongEnvSkipsCAEnvVarsWhenNotConfigured(t *testing.T) {
 	kv.Env.Defaults = make(map[string]string)
 
 	e := &Environment{
-		cfg: &config.ProjectConfig{
-			KongConfig: config.KongEnvConfig{Env: make(map[string]string)},
-		},
+		spec:  RuntimeSpec{KongEnvOverrides: make(map[string]string)},
 		kv:    kv,
 		trust: trust.TrustResolution{}, // Enabled=false
 	}

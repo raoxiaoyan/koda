@@ -518,10 +518,7 @@ func newDoctorCmd() *cobra.Command {
 
 			// 2. UID
 			if setupErr == nil {
-				uid := runtime.ResolveUID(&config.RuntimeConfig{
-					UID: appCtx.Config.Runtime.UID,
-					GID: appCtx.Config.Runtime.GID,
-				})
+				uid := runtime.ResolveUID(appCtx.Config.Runtime.UID, appCtx.Config.Runtime.GID)
 				log.Success("Host UID/GID detected", "uid", uid)
 			}
 
@@ -751,7 +748,12 @@ Examples:
 				}
 			}
 
-			if err := builder.BuildTestImage(ctx, appCtx.DockerClient(), baseImg, testImg, resolvedDockerfilePath, appCtx.Trust.Build, effectiveNoCache); err != nil {
+			if err := builder.BuildTestImage(ctx, appCtx.DockerClient(), builder.ImageSpec{
+					BaseImage:      baseImg,
+					TestImage:      testImg,
+					DockerfilePath: resolvedDockerfilePath,
+					Trust:          appCtx.Trust.Build,
+				}, effectiveNoCache); err != nil {
 				log.ClassifyError(err)
 				return err
 			}

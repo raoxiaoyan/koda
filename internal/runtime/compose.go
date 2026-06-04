@@ -13,11 +13,11 @@ import (
 )
 
 func (e *Environment) startCustomServices(ctx context.Context, projectPath string) error {
-	if len(e.cfg.Services.CustomCompose) == 0 {
+	if len(e.spec.CustomCompose) == 0 {
 		return nil
 	}
 
-	log.Step("Starting compose custom services (%d)", len(e.cfg.Services.CustomCompose))
+	log.Step("Starting compose custom services (%d)", len(e.spec.CustomCompose))
 	if err := e.startComposeCustomServices(ctx, projectPath); err != nil {
 		return err
 	}
@@ -81,14 +81,14 @@ func (e *Environment) writeCustomComposeFile(projectPath string) (string, error)
 func (e *Environment) customComposeSpec(projectPath string) (map[string]any, error) {
 	services := map[string]any{}
 	networks := map[string]any{}
-	serviceNames := make([]string, 0, len(e.cfg.Services.CustomCompose))
-	for name := range e.cfg.Services.CustomCompose {
+	serviceNames := make([]string, 0, len(e.spec.CustomCompose))
+	for name := range e.spec.CustomCompose {
 		serviceNames = append(serviceNames, name)
 	}
 	sort.Strings(serviceNames)
 
 	for _, serviceName := range serviceNames {
-		rawService, ok := e.cfg.Services.CustomCompose[serviceName].(map[string]any)
+		rawService, ok := e.spec.CustomCompose[serviceName].(map[string]any)
 		if !ok {
 			return nil, fmt.Errorf("services.custom.%s must be a mapping", serviceName)
 		}
