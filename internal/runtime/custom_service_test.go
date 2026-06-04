@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/kong/koda/internal/buildinfo"
-	"github.com/kong/koda/internal/config"
 	"github.com/kong/koda/internal/versions"
 )
 
@@ -23,12 +22,10 @@ func TestCustomComposeSpecInjectsNamespaceNetworkByDefault(t *testing.T) {
 	namespaceBase := "koda-" + buildinfo.BuildSpec + "-6888bb17-ce-3.9.0"
 	env := &Environment{
 		ns: Namespace{Base: namespaceBase},
-		cfg: &config.ProjectConfig{
-			Services: config.ServicesConfig{
-				CustomCompose: map[string]any{
-					"ocspserver": map[string]any{
-						"image": "busybox:1.36",
-					},
+		spec: RuntimeSpec{
+			CustomCompose: map[string]any{
+				"ocspserver": map[string]any{
+					"image": "busybox:1.36",
 				},
 			},
 		},
@@ -72,13 +69,11 @@ func TestComposeProjectNameSanitizesNamespace(t *testing.T) {
 func TestCustomComposeSpecExpandsConfiguredNetworks(t *testing.T) {
 	env := &Environment{
 		ns: Namespace{Base: "koda-ns"},
-		cfg: &config.ProjectConfig{
-			Services: config.ServicesConfig{
-				CustomCompose: map[string]any{
-					"ocspserver": map[string]any{
-						"image":    "busybox:1.36",
-						"networks": []any{"${NETWORK_NAME}", "external-net"},
-					},
+		spec: RuntimeSpec{
+			CustomCompose: map[string]any{
+				"ocspserver": map[string]any{
+					"image":    "busybox:1.36",
+					"networks": []any{"${NETWORK_NAME}", "external-net"},
 				},
 			},
 		},
@@ -107,8 +102,7 @@ func TestBuildKongEnvMirrorsLicenseIntoKongTestEnv(t *testing.T) {
 	t.Setenv("KONG_LICENSE_DATA", `{"license":{"payload":"test"}}`)
 
 	env := &Environment{
-		cfg: &config.ProjectConfig{},
-		kv:  &versions.KongVersion{},
+		kv: &versions.KongVersion{},
 	}
 
 	got := map[string]string{}

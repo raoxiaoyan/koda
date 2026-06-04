@@ -81,12 +81,9 @@ func (e *Environment) ResolveDockerfile(forceExport bool) string {
 	return e.ensureDockerfile(forceExport)
 }
 
-// baseImage returns the official Kong image (no test tools).
+// baseImage returns the pre-resolved effective Kong base image.
 func (e *Environment) baseImage() string {
-	if e.cfg.Gateway.Image != "" {
-		return e.cfg.Gateway.Image
-	}
-	return e.kv.ImageRef(e.cfg.Gateway.Edition)
+	return e.spec.BaseImage
 }
 
 // ResolveTestImage returns the local tag for the test image derived from the
@@ -94,7 +91,7 @@ func (e *Environment) baseImage() string {
 // bind-mounted at runtime, so a single tag covers every assets.use choice.
 func (e *Environment) ResolveTestImage() string {
 	if e.testImageRef == "" {
-		e.testImageRef = builder.TestImageTag(e.cfg.Gateway.Edition, e.kv.Version)
+		e.testImageRef = builder.TestImageTag(e.spec.Edition, e.kv.Version)
 	}
 	return e.testImageRef
 }
@@ -177,7 +174,7 @@ func (e *Environment) buildKongEnv(sidecarEnv map[string]string) []string {
 	}
 
 	// User config
-	for k, v := range e.cfg.KongConfig.Env {
+	for k, v := range e.spec.KongEnvOverrides {
 		env[k] = v
 	}
 
@@ -218,8 +215,8 @@ func (e *Environment) buildKongEnv(sidecarEnv map[string]string) []string {
 	}, ";")
 
 	// Auto-set KONG_PLUGINS from declared plugins
-	if len(e.cfg.Plugins) > 0 {
-		env["KONG_PLUGINS"] = e.cfg.AllPluginNames()
+	if e.spec.KongPlugins != "" {
+		env["KONG_PLUGINS"] = e.spec.KongPlugins
 	}
 
 	// Enterprise license priority: environment variable > koda.yaml license_data > license_path file.
@@ -227,22 +224,22 @@ func (e *Environment) buildKongEnv(sidecarEnv map[string]string) []string {
 	if license != "" {
 		log.Debugf("License: from env KONG_LICENSE_DATA (%d bytes)", len(license))
 	}
-	if license == "" && e.cfg.Gateway.LicenseData != "" {
-		license = e.cfg.Gateway.LicenseData
+	if license == "" && e.spec.LicenseData != "" {
+		license = e.spec.LicenseData
 		log.Debugf("License: from koda.yaml gateway.license_data (%d bytes)", len(license))
 	}
-	if license == "" && e.cfg.Gateway.LicensePath != "" {
-		if data, err := os.ReadFile(e.cfg.Gateway.LicensePath); err == nil {
+	if license == "" && e.spec.LicensePath != "" {
+		if data, err := os.ReadFile(e.spec.LicensePath); err == nil {
 			license = strings.TrimSpace(string(data))
-			log.Debugf("License: from file %s (%d bytes)", e.cfg.Gateway.LicensePath, len(license))
+			log.Debugf("License: from file %s (%d bytes)", e.spec.LicensePath, len(license))
 		} else {
-			log.Warnf("Cannot read license_path %q: %v", e.cfg.Gateway.LicensePath, err)
+			log.Warnf("Cannot read license_path %q: %v", e.spec.LicensePath, err)
 		}
 	}
 	if license != "" {
 		env["KONG_LICENSE_DATA"] = license
 		env["KONG_TEST_LICENSE_DATA"] = license
-	} else if e.cfg.Gateway.Edition == "enterprise" {
+	} else if e.spec.Edition == "enterprise" {
 		log.Warnf("KONG_LICENSE_DATA is empty — EE features will not work")
 		log.Warnf("Set via: env KONG_LICENSE_DATA, koda.yaml gateway.license_data, or gateway.license_path")
 	}
@@ -264,7 +261,7 @@ func (e *Environment) buildKongEnv(sidecarEnv map[string]string) []string {
 
 func (e *Environment) checkDeprecatedEnv() {
 	for _, dep := range e.kv.Env.Deprecated {
-		if _, set := e.cfg.KongConfig.Env[dep.Name]; set {
+		if _, set := e.spec.KongEnvOverrides[dep.Name]; set {
 			log.Warnf("ENV %q deprecated since Kong %s: %s (use: %s)",
 				dep.Name, dep.Since, dep.Message, dep.Replacement)
 		}
@@ -277,10 +274,10 @@ func (e *Environment) checkEEPrereqs() error {
 	// Check the license across the three supported sources in priority order.
 	license := os.Getenv("KONG_LICENSE_DATA")
 	if license == "" {
-		license = e.cfg.Gateway.LicenseData
+		license = e.spec.LicenseData
 	}
-	if license == "" && e.cfg.Gateway.LicensePath != "" {
-		if data, err := os.ReadFile(e.cfg.Gateway.LicensePath); err == nil {
+	if license == "" && e.spec.LicensePath != "" {
+		if data, err := os.ReadFile(e.spec.LicensePath); err == nil {
 			license = strings.TrimSpace(string(data))
 		}
 	}
@@ -291,7 +288,7 @@ func (e *Environment) checkEEPrereqs() error {
 			"    koda.yaml: gateway.license_path: ./license.json")
 	}
 
-	if e.cfg.Gateway.Image == "" && e.kv.ImageRef("enterprise") == ":" {
+	if e.spec.BaseImage == "" {
 		errs = append(errs, fmt.Sprintf("no EE image configured for Kong %s", e.kv.Version))
 	}
 

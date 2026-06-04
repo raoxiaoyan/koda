@@ -25,7 +25,7 @@ func (e *Environment) RunTests(ctx context.Context, projectPath string, bustedAr
 	}
 	kongImage := e.kongImage()
 
-	specDir := e.cfg.Test.SpecDir
+	specDir := e.spec.SpecDir
 	if specDir == "" {
 		specDir = "spec"
 	}

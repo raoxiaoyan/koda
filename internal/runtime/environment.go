@@ -9,7 +9,6 @@ import (
 
 	"github.com/kong/koda/internal/assets"
 	"github.com/kong/koda/internal/builder"
-	"github.com/kong/koda/internal/config"
 	"github.com/kong/koda/internal/log"
 	"github.com/kong/koda/internal/trust"
 	"github.com/kong/koda/internal/versions"
@@ -20,7 +19,7 @@ type Environment struct {
 	cli         *dockerclient.Client
 	ns          Namespace
 	kv          *versions.KongVersion
-	cfg         *config.ProjectConfig
+	spec        RuntimeSpec
 	uid         ResolvedUID
 	timeout     time.Duration
 	versionsDir string // path to koda's versions/ directory
@@ -31,7 +30,7 @@ type Environment struct {
 	project string
 
 	testImageRef string
-	assetsDir    string                // host directory materialized by internal/assets, mounted at /kong
+	assetsDir    string                  // host directory materialized by internal/assets, mounted at /kong
 	assetsRes    assets.AssetsResolution // pre-computed assets decision from internal/app
 	trust        trust.TrustResolution
 }
@@ -44,22 +43,22 @@ func NewEnvironment(
 	cli *dockerclient.Client,
 	ns Namespace,
 	kv *versions.KongVersion,
-	cfg *config.ProjectConfig,
+	spec RuntimeSpec,
 	versionsDir string,
 	projectPath string,
 	trustRes trust.TrustResolution,
 	assetsRes assets.AssetsResolution,
 ) (*Environment, error) {
-	timeout, err := time.ParseDuration(cfg.Runtime.HealthTimeout)
-	if err != nil {
-		timeout = 120 * time.Second
+	timeout := 120 * time.Second
+	if d, err := time.ParseDuration(spec.HealthTimeout); err == nil {
+		timeout = d
 	}
 	return &Environment{
 		cli:         cli,
 		ns:          ns,
 		kv:          kv,
-		cfg:         cfg,
-		uid:         ResolveUID(&cfg.Runtime),
+		spec:        spec,
+		uid:         ResolveUID(spec.UID, spec.GID),
 		timeout:     timeout,
 		versionsDir: versionsDir,
 		project:     projectPath,
@@ -73,11 +72,11 @@ func NewEnvironment(
 // Up starts Postgres, ensures the test image exists, and runs migrations.
 // Use 'koda build --force' before 'koda up' when you need a rebuild.
 func (e *Environment) Up(ctx context.Context, projectPath string) error {
-	log.Info("Starting environment", "kong", e.kv.Version, "edition", e.cfg.Gateway.Edition)
+	log.Info("Starting environment", "kong", e.kv.Version, "edition", e.spec.Edition)
 	log.Debugf("Namespace: %s", e.ns.Base)
 	log.Debugf("Host UID:GID: %s", e.uid)
 	// EE pre-flight
-	if e.cfg.Gateway.Edition == "enterprise" {
+	if e.spec.Edition == "enterprise" {
 		if err := e.checkEEPrereqs(); err != nil {
 			return err
 		}
@@ -90,7 +89,7 @@ func (e *Environment) Up(ctx context.Context, projectPath string) error {
 	}
 
 	// PostgreSQL
-	if e.cfg.Services.Postgres {
+	if e.spec.Postgres {
 		log.Step("Starting PostgreSQL (%s)", e.kv.PostgresImage())
 		if err := e.startPostgres(ctx); err != nil {
 			return fmt.Errorf("postgres: %w", err)
@@ -108,8 +107,8 @@ func (e *Environment) Up(ctx context.Context, projectPath string) error {
 
 	// Test image build.
 	baseImg := e.baseImage()
-	if e.cfg.Gateway.Image == "" && !e.kv.HasImageForEdition(e.cfg.Gateway.Edition) {
-		return fmt.Errorf("no %s image configured for Kong %s", e.cfg.Gateway.Edition, e.kv.Version)
+	if baseImg == "" {
+		return fmt.Errorf("no %s image configured for Kong %s", e.spec.Edition, e.kv.Version)
 	}
 	log.Step("Pulling base Kong image %s", baseImg)
 	if err := e.pullImage(ctx, baseImg); err != nil {
@@ -127,7 +126,12 @@ func (e *Environment) Up(ctx context.Context, projectPath string) error {
 	// Priority: versions/{version}/Dockerfile.test > embedded Dockerfile.test
 	dockerfilePath := e.ensureDockerfile(false)
 
-	if err := builder.EnsureTestImage(ctx, e.cli, baseImg, testImg, dockerfilePath, e.trust.Build); err != nil {
+	if err := builder.EnsureTestImage(ctx, e.cli, builder.ImageSpec{
+		BaseImage:      baseImg,
+		TestImage:      testImg,
+		DockerfilePath: dockerfilePath,
+		Trust:          e.trust.Build,
+	}); err != nil {
 		return fmt.Errorf("building test image: %w", err)
 	}
 
@@ -137,7 +141,7 @@ func (e *Environment) Up(ctx context.Context, projectPath string) error {
 	}
 
 	// Migrations
-	if e.cfg.Services.Postgres && e.kv.Migrations.BootstrapRequired {
+	if e.spec.Postgres && e.kv.Migrations.BootstrapRequired {
 		log.Step("Running Kong migrations bootstrap")
 		if err := e.runMigrations(ctx); err != nil {
 			return fmt.Errorf("migrations: %w", err)

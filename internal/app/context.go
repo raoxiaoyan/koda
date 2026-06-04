@@ -134,76 +134,46 @@ func (c *Context) ResolveVersion() (*versions.KongVersion, error) {
 // It calls ResolveAssets to compute the final assets decision (including dev
 // image ref auto-pinning) before passing a pre-computed AssetsResolution to
 // the runtime, so the environment executes a spec rather than re-detecting.
-//
-// The toProjectConfig bridge is still used for fields not yet migrated to specs;
-// it will shrink further in PR 4 when RuntimeSpec is introduced.
 func (c *Context) MakeEnvironment(ctx context.Context, kv *versions.KongVersion) (*runtime.Environment, error) {
 	ns := runtime.NewNamespace(c.Config.ProjectRoot, c.Config.Gateway.Edition, kv.Version)
-	cfg := c.toProjectConfig()
+	spec := c.buildRuntimeSpec(kv)
 	assetsRes, err := c.ResolveAssets(ctx, kv)
 	if err != nil {
 		return nil, fmt.Errorf("resolving assets: %w", err)
 	}
-	return runtime.NewEnvironment(c.cli, ns, kv, cfg, c.versionsDir, c.Config.ProjectRoot, c.Trust, assetsRes)
+	return runtime.NewEnvironment(c.cli, ns, kv, spec, c.versionsDir, c.Config.ProjectRoot, c.Trust, assetsRes)
 }
 
-// toProjectConfig converts ResolvedConfig back to *config.ProjectConfig for
-// the runtime and builder packages that still accept the raw config type.
-//
-// TEMPORARY: this bridge will be removed in PR 3/4 when runtime.NewEnvironment
-// is updated to consume RuntimeSpec.
-func (c *Context) toProjectConfig() *config.ProjectConfig {
+// buildRuntimeSpec assembles a RuntimeSpec from the resolved config and the
+// Kong version, pre-computing all fields the runtime executor needs so it
+// does not re-interpret raw configuration.
+func (c *Context) buildRuntimeSpec(kv *versions.KongVersion) runtime.RuntimeSpec {
 	rc := c.Config
-	cfg := config.DefaultConfig()
 
-	cfg.Gateway.Version = rc.Gateway.Version
-	cfg.Gateway.Edition = rc.Gateway.Edition
-	cfg.Gateway.Image = rc.Gateway.Image
-	cfg.Gateway.LicensePath = rc.Gateway.LicensePath
-	cfg.Gateway.LicenseData = rc.Gateway.LicenseData
-	cfg.Gateway.TargetArch = rc.Gateway.TargetArch
+	baseImage := rc.Gateway.Image
+	if baseImage == "" {
+		baseImage = kv.ImageRef(rc.Gateway.Edition)
+	}
 
-	// Assets fields omitted: runtime receives AssetsResolution directly via
-	// MakeEnvironment and no longer reads cfg.Assets.*.
+	kongPlugins := ""
+	if len(rc.Plugins) > 0 {
+		kongPlugins = c.AllPluginNames()
+	}
 
-	// custom_ca_cert: kept for any remaining cfg readers; trust decisions are
-	// made via the TrustResolution passed to NewEnvironment.
-	cfg.Runtime.CustomCACert = rc.Trust.CustomCACertPath
-	cfg.Runtime.Insecure = rc.Trust.Insecure
-	cfg.Runtime.UID = rc.Runtime.UID
-	cfg.Runtime.GID = rc.Runtime.GID
-	cfg.Runtime.HealthTimeout = rc.Runtime.HealthTimeout
-
-	cfg.Test.SpecDir = rc.Test.SpecDir
-	cfg.Test.BustedArgs = rc.Test.BustedArgs
-	cfg.Test.Timeout = rc.Test.Timeout
-
-	cfg.Compatibility.MinVersion = rc.Compatibility.MinVersion
-	cfg.Compatibility.MaxVersion = rc.Compatibility.MaxVersion
-
-	cfg.Matrix.GatewayVersions = rc.Matrix.GatewayVersions
-	cfg.Matrix.DBStrategies = rc.Matrix.DBStrategies
-	cfg.Matrix.Concurrency = rc.Matrix.Concurrency
-	cfg.Matrix.ContinueOnFailure = rc.Matrix.ContinueOnFailure
-
-	cfg.Plugins = rc.Plugins
-
-	cfg.Services.Postgres = rc.Services.Postgres
-	cfg.Services.Redis = rc.Services.Redis
-	cfg.Services.Cassandra = rc.Services.Cassandra
-	cfg.Services.Grpcbin = rc.Services.Grpcbin
-	cfg.Services.CustomCompose = rc.Services.CustomCompose
-
-	cfg.KongConfig.Env = rc.KongEnv.Env
-	cfg.KongConfig.ConfFile = rc.KongEnv.ConfFile
-	cfg.KongConfig.NginxTemplate = rc.KongEnv.NginxTemplate
-
-	cfg.Output.Format = rc.Output.Format
-	cfg.Output.JUnitPath = rc.Output.JUnitPath
-	cfg.Output.ShowErrorLog = rc.Output.ShowErrorLog
-	cfg.Output.ErrorLogTail = rc.Output.ErrorLogTail
-
-	return cfg
+	return runtime.RuntimeSpec{
+		BaseImage:        baseImage,
+		Edition:          rc.Gateway.Edition,
+		LicenseData:      rc.Gateway.LicenseData,
+		LicensePath:      rc.Gateway.LicensePath,
+		Postgres:         rc.Services.Postgres,
+		CustomCompose:    rc.Services.CustomCompose,
+		KongEnvOverrides: rc.KongEnv.Env,
+		KongPlugins:      kongPlugins,
+		SpecDir:          rc.Test.SpecDir,
+		UID:              rc.Runtime.UID,
+		GID:              rc.Runtime.GID,
+		HealthTimeout:    rc.Runtime.HealthTimeout,
+	}
 }
 
 // LuaPlugins returns only the Lua-type plugins from the resolved config.
