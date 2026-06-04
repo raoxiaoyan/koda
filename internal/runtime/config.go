@@ -9,6 +9,7 @@ import (
 
 	"github.com/docker/docker/api/types/image"
 	"github.com/docker/docker/api/types/mount"
+	dockerclient "github.com/docker/docker/client"
 
 	"github.com/kong/koda/internal/builder"
 	"github.com/kong/koda/internal/log"
@@ -102,19 +103,24 @@ func (e *Environment) kongImage() string {
 	return e.ResolveTestImage()
 }
 
-func (e *Environment) pullImage(ctx context.Context, ref string) error {
-	_, _, err := e.cli.ImageInspectWithRaw(ctx, ref)
+// pullImage is a package-level helper so narrow executors can pull images
+// without holding a full *Environment.
+func pullImage(ctx context.Context, cli *dockerclient.Client, ref string) error {
+	_, _, err := cli.ImageInspectWithRaw(ctx, ref)
 	if err == nil {
 		log.Debugf("Image %s found in local cache", ref)
 		return nil
 	}
-
-	reader, err := e.cli.ImagePull(ctx, ref, image.PullOptions{})
+	reader, err := cli.ImagePull(ctx, ref, image.PullOptions{})
 	if err != nil {
 		return err
 	}
 	defer reader.Close()
 	return log.StreamPullOutput(reader, ref)
+}
+
+func (e *Environment) pullImage(ctx context.Context, ref string) error {
+	return pullImage(ctx, e.cli, ref)
 }
 
 func (e *Environment) kongMounts(projectPath string, pluginReadOnly bool) []mount.Mount {

@@ -7,9 +7,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
-	"time"
 
 	"github.com/spf13/cobra"
 
@@ -17,7 +15,7 @@ import (
 	"github.com/kong/koda/internal/buildinfo"
 	"github.com/kong/koda/internal/cacert"
 	"github.com/kong/koda/internal/log"
-	"github.com/kong/koda/internal/versions"
+	"github.com/kong/koda/internal/matrix"
 )
 
 // ── Global flags ────────────────────────────────────────────────────────────
@@ -316,7 +314,7 @@ func newTailCmd() *cobra.Command {
 // ── koda test --matrix ───────────────────────────────────────────────────────
 
 func newMatrixCmd() *cobra.Command {
-	matrix := &cobra.Command{
+	matrixCmd := &cobra.Command{
 		Use:   "test",
 		Short: "Run tests (use --matrix for concurrent multi-version testing)",
 	}
@@ -338,14 +336,15 @@ func newMatrixCmd() *cobra.Command {
 				bustedArgs = args[cmd.ArgsLenAtDash():]
 			}
 
+			ctx, cancel := sigctx()
+			defer cancel()
+
 			if !matrixMode {
 				// Single version run
 				kv, err := appCtx.ResolveVersion()
 				if err != nil {
 					return err
 				}
-				ctx, cancel := sigctx()
-				defer cancel()
 				plan, err := appCtx.PrepareRun(ctx, kv)
 				if err != nil {
 					return err
@@ -358,92 +357,34 @@ func newMatrixCmd() *cobra.Command {
 			}
 
 			// Matrix run
-			var kvs []*versions.KongVersion
-			if len(appCtx.Config.Matrix.GatewayVersions) > 0 {
-				for _, v := range appCtx.Config.Matrix.GatewayVersions {
-					kv, err := appCtx.Registry().Resolve(v)
-					if err != nil {
-						return err
-					}
-					kvs = append(kvs, kv)
-				}
-			} else {
-				kvs = appCtx.Registry().InRange(appCtx.Config.Compatibility.MinVersion, appCtx.Config.Compatibility.MaxVersion)
-				if len(kvs) == 0 {
-					kvs = appCtx.Registry().All()
-				}
+			matrixPlan, err := appCtx.PrepareMatrix(ctx)
+			if err != nil {
+				return err
 			}
-
+			versionNames := make([]string, len(matrixPlan.Versions))
+			for i, kv := range matrixPlan.Versions {
+				versionNames[i] = kv.Version
+			}
 			concurrency := appCtx.Config.Matrix.Concurrency
 			if concurrency <= 0 {
 				concurrency = 4
-			}
-
-			versionNames := make([]string, len(kvs))
-			for i, kv := range kvs {
-				versionNames[i] = kv.Version
 			}
 			log.Info("Matrix test",
 				"versions", strings.Join(versionNames, ", "),
 				"concurrency", concurrency,
 				"mode", mode)
-
-			ctx, cancel := sigctx()
-			defer cancel()
-
-			sem := make(chan struct{}, concurrency)
-			results := make([]log.MatrixResult, len(kvs))
-			var wg sync.WaitGroup
-
-			for i, kv := range kvs {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					sem <- struct{}{}
-					defer func() { <-sem }()
-
-					start := time.Now()
-					res := log.MatrixResult{Version: kv.Version, DB: "postgres"}
-
-					plan, err := appCtx.PrepareRun(ctx, kv)
-					if err != nil {
-						res.Err = err
-						results[i] = res
-						return
-					}
-					if err := plan.Up(ctx); err != nil {
-						res.Err = err
-						results[i] = res
-						return
-					}
-					defer plan.Down(context.Background()) //nolint:errcheck
-
-					if err := plan.RunTests(ctx, bustedArgs); err != nil {
-						res.Err = err
-						res.Failed = 1
-					} else {
-						res.Passed = 1
-					}
-					res.Elapsed = time.Since(start)
-					results[i] = res
-				}()
-			}
-
-			wg.Wait()
-			log.PrintMatrixSummary(results)
-
-			for _, r := range results {
-				if r.Err != nil || r.Failed > 0 {
-					os.Exit(1)
-				}
+			results := matrixPlan.Execute(ctx, bustedArgs)
+			log.PrintMatrixSummary(matrixResultsToLog(results))
+			if matrix.AnyFailed(results) {
+				os.Exit(1)
 			}
 			return nil
 		},
 	}
 	run.Flags().BoolVar(&matrixMode, "matrix", false, "Run concurrently across all compatible Kong versions")
 	run.Flags().StringVar(&mode, "mode", "parallel", "parallel or serial")
-	matrix.AddCommand(run)
-	return matrix
+	matrixCmd.AddCommand(run)
+	return matrixCmd
 }
 
 // ── koda doctor ──────────────────────────────────────────────────────────────
@@ -625,6 +566,23 @@ output:
 			return nil
 		},
 	}
+}
+
+// matrixResultsToLog converts matrix.Result values to log.MatrixResult so the
+// existing log.PrintMatrixSummary renderer can be reused unchanged.
+func matrixResultsToLog(results []matrix.Result) []log.MatrixResult {
+	out := make([]log.MatrixResult, len(results))
+	for i, r := range results {
+		out[i] = log.MatrixResult{
+			Version: r.Version,
+			DB:      r.DB,
+			Passed:  r.Passed,
+			Failed:  r.Failed,
+			Elapsed: r.Elapsed,
+			Err:     r.Err,
+		}
+	}
+	return out
 }
 
 // ── koda version ─────────────────────────────────────────────────────────────
