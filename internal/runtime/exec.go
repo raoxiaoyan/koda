@@ -21,9 +21,6 @@ import (
 func (e *Environment) Shell(ctx context.Context, projectPath string) error {
 	log.Infof("Opening shell in Kong %s (plugin mounted at /custom-plugin)", e.kv.Version)
 	log.Infof("Type 'exit' to leave")
-	if err := e.validateCustomCACert(); err != nil {
-		return err
-	}
 	if err := e.ensureAssetsVolume(ctx); err != nil {
 		return err
 	}

@@ -15,6 +15,7 @@ import (
 	"github.com/docker/docker/api/types/mount"
 	"github.com/kong/koda/internal/cacert"
 	"github.com/kong/koda/internal/config"
+	"github.com/kong/koda/internal/trust"
 	"github.com/kong/koda/internal/versions"
 )
 
@@ -26,16 +27,18 @@ func TestKongMountsIncludesCustomCACert(t *testing.T) {
 	}
 
 	e := &Environment{
-		cfg: &config.ProjectConfig{
-			Runtime: config.RuntimeConfig{
-				CustomCACert: caCertPath,
+		cfg: &config.ProjectConfig{},
+		trust: trust.TrustResolution{
+			Run: trust.RuntimeTrustSpec{
+				Enabled:   true,
+				HostPath:  caCertPath,
+				MountPath: cacert.RuntimeMountPath,
 			},
 		},
 	}
 
 	mounts := e.kongMounts("/tmp/project", true)
 
-	// Find the CA cert mount
 	var caCertMount *mount.Mount
 	for i := range mounts {
 		if mounts[i].Target == cacert.RuntimeMountPath {
@@ -55,60 +58,47 @@ func TestKongMountsIncludesCustomCACert(t *testing.T) {
 	}
 }
 
-func TestKongMountsSkipsInvalidCustomCACert(t *testing.T) {
+func TestKongMountsSkipsCAMountWhenNotConfigured(t *testing.T) {
 	e := &Environment{
-		cfg: &config.ProjectConfig{
-			Runtime: config.RuntimeConfig{
-				CustomCACert: "/nonexistent/ca.pem",
-			},
-		},
+		cfg:   &config.ProjectConfig{},
+		trust: trust.TrustResolution{}, // Enabled=false
 	}
 
 	mounts := e.kongMounts("/tmp/project", true)
 
-	// Verify no CA cert mount was added
 	for _, m := range mounts {
 		if m.Target == cacert.RuntimeMountPath {
-			t.Fatal("should not mount nonexistent CA certificate file")
+			t.Fatal("should not mount CA certificate when trust is disabled")
 		}
 	}
 }
 
 func TestBuildKongEnvIncludesCAEnvVars(t *testing.T) {
-	tmpDir := t.TempDir()
-	caCertPath := filepath.Join(tmpDir, "ca.pem")
-	if err := writeTestCACert(caCertPath); err != nil {
-		t.Fatalf("writeTestCACert: %v", err)
-	}
-
 	kv := &versions.KongVersion{}
 	kv.Env.Defaults = make(map[string]string)
 
+	runtimeEnv := make(map[string]string, len(cacert.RuntimeEnvKeys()))
+	for _, k := range cacert.RuntimeEnvKeys() {
+		runtimeEnv[k] = cacert.RuntimeMountPath
+	}
+
 	e := &Environment{
 		cfg: &config.ProjectConfig{
-			Runtime: config.RuntimeConfig{
-				CustomCACert: caCertPath,
-			},
-			KongConfig: config.KongEnvConfig{
-				Env: make(map[string]string),
-			},
+			KongConfig: config.KongEnvConfig{Env: make(map[string]string)},
 		},
 		kv: kv,
+		trust: trust.TrustResolution{
+			Run: trust.RuntimeTrustSpec{
+				Enabled:   true,
+				MountPath: cacert.RuntimeMountPath,
+				Env:       runtimeEnv,
+			},
+		},
 	}
 
-	env := e.buildKongEnv(nil)
+	envMap := buildEnvMap(e.buildKongEnv(nil))
 
-	// Convert to map for easier checking
-	envMap := make(map[string]string)
-	for _, pair := range env {
-		parts := splitEnvVar(pair)
-		if len(parts) == 2 {
-			envMap[parts[0]] = parts[1]
-		}
-	}
-
-	expectedVars := cacert.RuntimeEnvKeys()
-	for _, varName := range expectedVars {
+	for _, varName := range cacert.RuntimeEnvKeys() {
 		if val, ok := envMap[varName]; !ok {
 			t.Errorf("environment variable %s not found", varName)
 		} else if val != cacert.RuntimeMountPath {
@@ -123,59 +113,33 @@ func TestBuildKongEnvSkipsCAEnvVarsWhenNotConfigured(t *testing.T) {
 
 	e := &Environment{
 		cfg: &config.ProjectConfig{
-			Runtime: config.RuntimeConfig{},
-			KongConfig: config.KongEnvConfig{
-				Env: make(map[string]string),
-			},
+			KongConfig: config.KongEnvConfig{Env: make(map[string]string)},
 		},
-		kv: kv,
+		kv:    kv,
+		trust: trust.TrustResolution{}, // Enabled=false
 	}
 
-	env := e.buildKongEnv(nil)
+	envMap := buildEnvMap(e.buildKongEnv(nil))
 
-	// Convert to map for easier checking
-	envMap := make(map[string]string)
-	for _, pair := range env {
-		parts := splitEnvVar(pair)
-		if len(parts) == 2 {
-			envMap[parts[0]] = parts[1]
-		}
-	}
-
-	restrictedVars := cacert.RuntimeEnvKeys()
-	for _, varName := range restrictedVars {
+	for _, varName := range cacert.RuntimeEnvKeys() {
 		if _, ok := envMap[varName]; ok {
-			t.Errorf("environment variable %s should not be set when CustomCACert is not configured", varName)
+			t.Errorf("environment variable %s should not be set when trust is disabled", varName)
 		}
 	}
 }
 
-func TestValidateCustomCACertRejectsInvalidPEM(t *testing.T) {
-	tmpDir := t.TempDir()
-	caCertPath := filepath.Join(tmpDir, "ca.pem")
-	if err := os.WriteFile(caCertPath, []byte("not a certificate"), 0o644); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
-
-	e := &Environment{
-		cfg: &config.ProjectConfig{
-			Runtime: config.RuntimeConfig{CustomCACert: caCertPath},
-		},
-	}
-
-	if err := e.validateCustomCACert(); err == nil {
-		t.Fatal("validateCustomCACert should reject invalid PEM data")
-	}
-}
-
-// splitEnvVar splits an environment variable string into key and value
-func splitEnvVar(envVar string) []string {
-	for i := 0; i < len(envVar); i++ {
-		if envVar[i] == '=' {
-			return []string{envVar[:i], envVar[i+1:]}
+// buildEnvMap converts "KEY=VALUE" pairs to a map for assertion.
+func buildEnvMap(pairs []string) map[string]string {
+	m := make(map[string]string, len(pairs))
+	for _, pair := range pairs {
+		for i := 0; i < len(pair); i++ {
+			if pair[i] == '=' {
+				m[pair[:i]] = pair[i+1:]
+				break
+			}
 		}
 	}
-	return []string{envVar}
+	return m
 }
 
 func writeTestCACert(certPath string) error {

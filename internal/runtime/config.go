@@ -11,7 +11,6 @@ import (
 	"github.com/docker/docker/api/types/mount"
 
 	"github.com/kong/koda/internal/builder"
-	"github.com/kong/koda/internal/cacert"
 	"github.com/kong/koda/internal/log"
 )
 
@@ -154,15 +153,12 @@ func (e *Environment) kongMounts(projectPath string, pluginReadOnly bool) []moun
 	}
 
 	// Mount custom CA certificate if provided.
-	resolvedCACert, err := e.resolveCustomCACert()
-	if err != nil {
-		log.Warnf("Skipping custom CA certificate mount: %v", err)
-	} else if resolvedCACert != nil {
-		log.Debugf("Mounting custom CA certificate %s", resolvedCACert.HostPath)
+	if e.trust.Run.Enabled {
+		log.Debugf("Mounting custom CA certificate %s", e.trust.Run.HostPath)
 		mounts = append(mounts, mount.Mount{
 			Type:     mount.TypeBind,
-			Source:   resolvedCACert.HostPath,
-			Target:   cacert.RuntimeMountPath,
+			Source:   e.trust.Run.HostPath,
+			Target:   e.trust.Run.MountPath,
 			ReadOnly: true,
 		})
 	}
@@ -252,9 +248,11 @@ func (e *Environment) buildKongEnv(sidecarEnv map[string]string) []string {
 	}
 
 	// Custom CA certificate: set environment variables to point to mounted certificate
-	if e.cfg.Runtime.CustomCACert != "" {
-		cacert.ApplyRuntimeEnv(env)
-		log.Debugf("Custom CA certificate configured at %s", cacert.RuntimeMountPath)
+	if e.trust.Run.Enabled {
+		for k, v := range e.trust.Run.Env {
+			env[k] = v
+		}
+		log.Debugf("Custom CA certificate configured at %s", e.trust.Run.MountPath)
 	}
 
 	result := make([]string, 0, len(env))
@@ -262,37 +260,6 @@ func (e *Environment) buildKongEnv(sidecarEnv map[string]string) []string {
 		result = append(result, k+"="+v)
 	}
 	return result
-}
-
-func (e *Environment) validateCustomCACert() error {
-	if _, err := e.resolveCustomCACert(); err != nil {
-		return fmt.Errorf("custom CA certificate: %w", err)
-	}
-	return nil
-}
-
-func (e *Environment) resolveCustomCACert() (*cacert.Resolved, error) {
-	if e.cfg == nil {
-		e.customCACert = nil
-		return nil, nil
-	}
-	if strings.TrimSpace(e.cfg.Runtime.CustomCACert) == "" {
-		e.customCACert = nil
-		return nil, nil
-	}
-	if e.customCACert != nil && e.customCACert.HostPath == e.cfg.Runtime.CustomCACert {
-		return e.customCACert, nil
-	}
-
-	resolved, err := cacert.ResolveOptional(e.cfg.Runtime.CustomCACert)
-	if err != nil {
-		return nil, err
-	}
-	e.customCACert = resolved
-	if resolved != nil {
-		e.cfg.Runtime.CustomCACert = resolved.HostPath
-	}
-	return resolved, nil
 }
 
 func (e *Environment) checkDeprecatedEnv() {

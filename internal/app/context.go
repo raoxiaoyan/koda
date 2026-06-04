@@ -11,6 +11,7 @@ import (
 	"github.com/kong/koda/internal/config"
 	"github.com/kong/koda/internal/log"
 	"github.com/kong/koda/internal/runtime"
+	"github.com/kong/koda/internal/trust"
 	"github.com/kong/koda/internal/versions"
 )
 
@@ -23,7 +24,10 @@ import (
 // infrastructure for a single command lifecycle.
 type Context struct {
 	// Config is the merged, immutable configuration for this invocation.
-	Config     ResolvedConfig
+	Config ResolvedConfig
+	// Trust is the fully-computed trust decision (custom CA cert) for this invocation.
+	// Produced once by trust.Resolve and consumed by builder and runtime executors.
+	Trust trust.TrustResolution
 	// ConfigMeta records which koda.yaml fields were found / set explicitly.
 	// Consumed by the doctor command for display purposes.
 	ConfigMeta config.LoadMetadata
@@ -74,8 +78,14 @@ func Setup(flags Flags) (*Context, error) {
 		return nil, err
 	}
 
+	trustRes, err := trust.Resolve(rc.Trust.CustomCACertPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolving custom CA certificate: %w", err)
+	}
+
 	return &Context{
 		Config:      rc,
+		Trust:       trustRes,
 		ConfigMeta:  rm.configMeta,
 		cli:         cli,
 		registry:    registry,
@@ -128,7 +138,7 @@ func (c *Context) ResolveVersion() (*versions.KongVersion, error) {
 func (c *Context) MakeEnvironment(kv *versions.KongVersion) (*runtime.Environment, error) {
 	ns := runtime.NewNamespace(c.Config.ProjectRoot, c.Config.Gateway.Edition, kv.Version)
 	cfg := c.toProjectConfig()
-	return runtime.NewEnvironment(c.cli, ns, kv, cfg, c.versionsDir, c.Config.ProjectRoot)
+	return runtime.NewEnvironment(c.cli, ns, kv, cfg, c.versionsDir, c.Config.ProjectRoot, c.Trust)
 }
 
 // toProjectConfig converts ResolvedConfig back to *config.ProjectConfig for

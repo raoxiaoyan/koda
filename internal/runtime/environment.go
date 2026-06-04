@@ -8,9 +8,9 @@ import (
 	dockerclient "github.com/docker/docker/client"
 
 	"github.com/kong/koda/internal/builder"
-	"github.com/kong/koda/internal/cacert"
 	"github.com/kong/koda/internal/config"
 	"github.com/kong/koda/internal/log"
+	"github.com/kong/koda/internal/trust"
 	"github.com/kong/koda/internal/versions"
 )
 
@@ -31,7 +31,7 @@ type Environment struct {
 
 	testImageRef string
 	assetsDir    string // host directory materialized by internal/assets, mounted at /kong
-	customCACert *cacert.Resolved
+	trust        trust.TrustResolution
 
 	// revisionLabelFn reads org.opencontainers.image.revision from an image.
 	// Defaults to imageRevisionLabel; overridable in tests to avoid Docker calls.
@@ -49,6 +49,7 @@ func NewEnvironment(
 	cfg *config.ProjectConfig,
 	versionsDir string,
 	projectPath string,
+	trustRes trust.TrustResolution,
 ) (*Environment, error) {
 	timeout, err := time.ParseDuration(cfg.Runtime.HealthTimeout)
 	if err != nil {
@@ -63,6 +64,7 @@ func NewEnvironment(
 		timeout:         timeout,
 		versionsDir:     versionsDir,
 		project:         projectPath,
+		trust:           trustRes,
 		revisionLabelFn: imageRevisionLabel,
 	}, nil
 }
@@ -75,10 +77,6 @@ func (e *Environment) Up(ctx context.Context, projectPath string) error {
 	log.Info("Starting environment", "kong", e.kv.Version, "edition", e.cfg.Gateway.Edition)
 	log.Debugf("Namespace: %s", e.ns.Base)
 	log.Debugf("Host UID:GID: %s", e.uid)
-	if err := e.validateCustomCACert(); err != nil {
-		return err
-	}
-
 	// EE pre-flight
 	if e.cfg.Gateway.Edition == "enterprise" {
 		if err := e.checkEEPrereqs(); err != nil {
@@ -130,7 +128,7 @@ func (e *Environment) Up(ctx context.Context, projectPath string) error {
 	// Priority: versions/{version}/Dockerfile.test > embedded Dockerfile.test
 	dockerfilePath := e.ensureDockerfile(false)
 
-	if err := builder.EnsureTestImage(ctx, e.cli, baseImg, testImg, dockerfilePath, e.cfg.Runtime.CustomCACert); err != nil {
+	if err := builder.EnsureTestImage(ctx, e.cli, baseImg, testImg, dockerfilePath, e.trust.Build); err != nil {
 		return fmt.Errorf("building test image: %w", err)
 	}
 
