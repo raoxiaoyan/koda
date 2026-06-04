@@ -17,9 +17,6 @@ import (
 // RunTests executes busted inside the Kong test container.
 func (e *Environment) RunTests(ctx context.Context, projectPath string, bustedArgs []string) error {
 	e.checkDeprecatedEnv()
-	if err := e.validateCustomCACert(); err != nil {
-		return err
-	}
 	if err := e.ensureAssetsVolume(ctx); err != nil {
 		return err
 	}

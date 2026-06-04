@@ -566,17 +566,14 @@ func newDoctorCmd() *cobra.Command {
 
 			// 6. Custom CA certificate
 			if setupErr == nil {
-				if strings.TrimSpace(appCtx.Config.Trust.CustomCACertPath) == "" {
+				if !appCtx.Trust.Enabled {
 					log.Info("Custom CA certificate not configured")
-				} else if resolvedCACert, err := cacert.ResolveOptional(appCtx.Config.Trust.CustomCACertPath); err != nil {
-					log.Error("Custom CA certificate invalid", "err", err)
-					allOK = false
 				} else {
-					fingerprint := resolvedCACert.SHA256
+					fingerprint := appCtx.Trust.Digest
 					if len(fingerprint) > 12 {
 						fingerprint = fingerprint[:12]
 					}
-					log.Success("Custom CA certificate valid", "path", resolvedCACert.HostPath, "sha256", fingerprint)
+					log.Success("Custom CA certificate valid", "path", appCtx.Trust.ResolvedPath, "sha256", fingerprint)
 				}
 			}
 
@@ -755,7 +752,7 @@ Examples:
 				}
 			}
 
-			if err := builder.BuildTestImage(ctx, appCtx.DockerClient(), baseImg, testImg, resolvedDockerfilePath, appCtx.Config.Trust.CustomCACertPath, effectiveNoCache); err != nil {
+			if err := builder.BuildTestImage(ctx, appCtx.DockerClient(), baseImg, testImg, resolvedDockerfilePath, appCtx.Trust.Build, effectiveNoCache); err != nil {
 				log.ClassifyError(err)
 				return err
 			}

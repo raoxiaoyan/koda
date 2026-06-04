@@ -11,6 +11,7 @@ import (
 
 	"github.com/kong/koda/internal/buildinfo"
 	"github.com/kong/koda/internal/cacert"
+	"github.com/kong/koda/internal/trust"
 )
 
 func TestTestImageTagOSS(t *testing.T) {
@@ -123,9 +124,9 @@ func TestStreamBuildOutputEmitsHeartbeatWhileSilent(t *testing.T) {
 }
 
 func TestBuildContextIncludesCustomCACert(t *testing.T) {
-	resolved := &cacert.Resolved{Content: []byte("test-cert")}
+	ts := trust.BuildTrustSpec{Content: []byte("test-cert")}
 
-	ctx, err := buildContext([]byte("FROM kong\n"), resolved)
+	ctx, err := buildContext([]byte("FROM kong\n"), ts)
 	if err != nil {
 		t.Fatalf("buildContext: %v", err)
 	}
@@ -140,7 +141,7 @@ func TestBuildContextIncludesCustomCACert(t *testing.T) {
 }
 
 func TestBuildContextIncludesEmptyCustomCACertPlaceholder(t *testing.T) {
-	ctx, err := buildContext([]byte("FROM kong\n"), nil)
+	ctx, err := buildContext([]byte("FROM kong\n"), trust.BuildTrustSpec{})
 	if err != nil {
 		t.Fatalf("buildContext: %v", err)
 	}
@@ -197,15 +198,15 @@ func TestEnsureCustomCACertDockerfileRestoresBaseImageUserWhenUnset(t *testing.T
 	}
 }
 
-func TestImageMatchesCustomCACertLabel(t *testing.T) {
-	resolved := &cacert.Resolved{SHA256: "abc123"}
-	if !imageMatchesCustomCACertLabel(map[string]string{cacert.ImageLabelSHA256: "abc123"}, resolved) {
-		t.Fatal("expected matching custom CA label to be accepted")
+func TestImageLabelMatchesTrustSpec(t *testing.T) {
+	ts := trust.BuildTrustSpec{Labels: map[string]string{cacert.ImageLabelSHA256: "abc123"}}
+	if !imageLabelMatchesTrustSpec(map[string]string{cacert.ImageLabelSHA256: "abc123"}, ts) {
+		t.Fatal("expected matching label to be accepted")
 	}
-	if imageMatchesCustomCACertLabel(map[string]string{cacert.ImageLabelSHA256: "other"}, resolved) {
-		t.Fatal("expected mismatched custom CA label to be rejected")
+	if imageLabelMatchesTrustSpec(map[string]string{cacert.ImageLabelSHA256: "other"}, ts) {
+		t.Fatal("expected mismatched label to be rejected")
 	}
-	if !imageMatchesCustomCACertLabel(nil, nil) {
+	if !imageLabelMatchesTrustSpec(nil, trust.BuildTrustSpec{Labels: map[string]string{cacert.ImageLabelSHA256: ""}}) {
 		t.Fatal("expected nil labels to match when no custom CA is configured")
 	}
 }

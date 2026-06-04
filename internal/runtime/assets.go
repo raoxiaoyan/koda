@@ -214,10 +214,6 @@ func (e *Environment) PrepareAssets(ctx context.Context) error {
 // migrations) used by `koda run` to auto-recover when the user runs tests
 // without an explicit prior `koda build`.
 func (e *Environment) EnsureTestImage(ctx context.Context) (string, error) {
-	if err := e.validateCustomCACert(); err != nil {
-		return "", err
-	}
-
 	testImg := e.ResolveTestImage()
 	if builder.ImageExists(ctx, e.cli, testImg) {
 		return testImg, nil
@@ -233,7 +229,7 @@ func (e *Environment) EnsureTestImage(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("pulling base image %s: %w", baseImg, err)
 	}
 	dockerfilePath := e.ensureDockerfile(false)
-	if err := builder.EnsureTestImage(ctx, e.cli, baseImg, testImg, dockerfilePath, e.cfg.Runtime.CustomCACert); err != nil {
+	if err := builder.EnsureTestImage(ctx, e.cli, baseImg, testImg, dockerfilePath, e.trust.Build); err != nil {
 		return "", fmt.Errorf("building test image: %w", err)
 	}
 	return testImg, nil
