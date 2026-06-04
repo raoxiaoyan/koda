@@ -153,6 +153,11 @@ func (e *Environment) Up(ctx context.Context, projectPath string) error {
 	return nil
 }
 
+// AssetsResolution returns the pre-computed assets decision for this environment.
+func (e *Environment) AssetsResolution() assets.AssetsResolution {
+	return e.assetsRes
+}
+
 // Down removes all containers and the network. No files left on host.
 // The test image (koda-<spec>-<edition>:<kong-version>) is preserved in Docker's image cache.
 func (e *Environment) Down(ctx context.Context) error {

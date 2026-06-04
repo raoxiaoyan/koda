@@ -11,18 +11,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/docker/docker/api/types/image"
-	dockerclient "github.com/docker/docker/client"
 	"github.com/spf13/cobra"
 
 	"github.com/kong/koda/internal/app"
-	"github.com/kong/koda/internal/assets"
-	"github.com/kong/koda/internal/builder"
 	"github.com/kong/koda/internal/buildinfo"
 	"github.com/kong/koda/internal/cacert"
-	"github.com/kong/koda/internal/config"
 	"github.com/kong/koda/internal/log"
-	"github.com/kong/koda/internal/runtime"
 	"github.com/kong/koda/internal/versions"
 )
 
@@ -98,24 +92,6 @@ func currentFlags() app.Flags {
 	}
 }
 
-type buildAssetsValidator interface {
-	PrepareAssets(ctx context.Context) error
-}
-
-func validateAssetsForBuild(ctx context.Context, env buildAssetsValidator) error {
-	log.Step("Validating configured test assets")
-	if err := env.PrepareAssets(ctx); err != nil {
-		return fmt.Errorf("validating test assets: %w", err)
-	}
-	return nil
-}
-
-func warnInvalidAssetsForBuild(ctx context.Context, env buildAssetsValidator) {
-	if err := validateAssetsForBuild(ctx, env); err != nil {
-		log.Warnf("Configured test assets are not ready: %v", err)
-		log.Warnf("koda build will continue, but koda up / koda run may fail until assets are fixed")
-	}
-}
 
 func sigctx() (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -154,15 +130,11 @@ run 'koda build --force' first, then run 'koda up'.`,
 			}
 			ctx, cancel := sigctx()
 			defer cancel()
-			env, err := appCtx.MakeEnvironment(ctx, kv)
+			plan, err := appCtx.PrepareRun(ctx, kv)
 			if err != nil {
 				return err
 			}
-			if err := env.Up(ctx, appCtx.Config.ProjectRoot); err != nil {
-				log.ClassifyError(err)
-				return err
-			}
-			return nil
+			return plan.Up(ctx)
 		},
 	}
 	cmd.Flags().IntVar(&uid, "uid", 0, "Override host UID for volume ownership (auto-detected by default)")
@@ -193,22 +165,20 @@ running tests so the happy path always works.`,
 			}
 			ctx, cancel := sigctx()
 			defer cancel()
-			env, err := appCtx.MakeEnvironment(ctx, kv)
+			plan, err := appCtx.PrepareRun(ctx, kv)
 			if err != nil {
 				return err
 			}
 
 			if autoUp {
-				if err := env.Up(ctx, appCtx.Config.ProjectRoot); err != nil {
-					log.ClassifyError(err)
+				if err := plan.Up(ctx); err != nil {
 					return err
 				}
 			} else {
 				// --auto-up=false skips postgres/migrations but we still need the
 				// test image to exist — otherwise RunTests fails opaquely. Build
 				// it on the fly when absent so 'koda run' on a cold cache works.
-				if _, err := env.EnsureTestImage(ctx); err != nil {
-					log.ClassifyError(err)
+				if _, err := plan.EnsureTestImage(ctx); err != nil {
 					return err
 				}
 			}
@@ -218,11 +188,7 @@ running tests so the happy path always works.`,
 				bustedArgs = args[cmd.ArgsLenAtDash():]
 			}
 
-			if err := env.RunTests(ctx, appCtx.Config.ProjectRoot, bustedArgs); err != nil {
-				log.ClassifyError(err)
-				return err
-			}
-			return nil
+			return plan.RunTests(ctx, bustedArgs)
 		},
 	}
 	cmd.Flags().BoolVar(&autoUp, "auto-up", true, "Automatically start environment if not running")
@@ -246,11 +212,11 @@ func newDownCmd() *cobra.Command {
 			}
 			ctx, cancel := sigctx()
 			defer cancel()
-			env, err := appCtx.MakeEnvironment(ctx, kv)
+			plan, err := appCtx.PrepareRun(ctx, kv)
 			if err != nil {
 				return err
 			}
-			return env.Down(ctx)
+			return plan.Down(ctx)
 		},
 	}
 }
@@ -273,11 +239,11 @@ func newShellCmd() *cobra.Command {
 			}
 			ctx, cancel := sigctx()
 			defer cancel()
-			env, err := appCtx.MakeEnvironment(ctx, kv)
+			plan, err := appCtx.PrepareRun(ctx, kv)
 			if err != nil {
 				return err
 			}
-			return env.Shell(ctx, appCtx.Config.ProjectRoot)
+			return plan.Shell(ctx)
 		},
 	}
 }
@@ -307,7 +273,7 @@ func newTailCmd() *cobra.Command {
 			}
 			ctx, cancel := sigctx()
 			defer cancel()
-			env, err := appCtx.MakeEnvironment(ctx, kv)
+			plan, err := appCtx.PrepareRun(ctx, kv)
 			if err != nil {
 				return err
 			}
@@ -327,7 +293,7 @@ func newTailCmd() *cobra.Command {
 				filePath = args[0]
 			}
 
-			content, err := env.TailFile(ctx, appCtx.Config.ProjectRoot, filePath, lines, follow)
+			content, err := plan.TailFile(ctx, filePath, lines, follow)
 			if err != nil {
 				log.Warnf("Tail failed: %v", err)
 				log.Infof("Run 'koda run' first, or use 'koda tail -f' while tests are starting")
@@ -380,16 +346,15 @@ func newMatrixCmd() *cobra.Command {
 				}
 				ctx, cancel := sigctx()
 				defer cancel()
-				env, err := appCtx.MakeEnvironment(ctx, kv)
+				plan, err := appCtx.PrepareRun(ctx, kv)
 				if err != nil {
 					return err
 				}
-				if err := env.Up(ctx, appCtx.Config.ProjectRoot); err != nil {
-					log.ClassifyError(err)
+				if err := plan.Up(ctx); err != nil {
 					return err
 				}
-				defer env.Down(context.Background()) //nolint:errcheck
-				return env.RunTests(ctx, appCtx.Config.ProjectRoot, bustedArgs)
+				defer plan.Down(context.Background()) //nolint:errcheck
+				return plan.RunTests(ctx, bustedArgs)
 			}
 
 			// Matrix run
@@ -440,20 +405,20 @@ func newMatrixCmd() *cobra.Command {
 					start := time.Now()
 					res := log.MatrixResult{Version: kv.Version, DB: "postgres"}
 
-					env, err := appCtx.MakeEnvironment(ctx, kv)
+					plan, err := appCtx.PrepareRun(ctx, kv)
 					if err != nil {
 						res.Err = err
 						results[i] = res
 						return
 					}
-					if err := env.Up(ctx, appCtx.Config.ProjectRoot); err != nil {
+					if err := plan.Up(ctx); err != nil {
 						res.Err = err
 						results[i] = res
 						return
 					}
-					defer env.Down(context.Background()) //nolint:errcheck
+					defer plan.Down(context.Background()) //nolint:errcheck
 
-					if err := env.RunTests(ctx, appCtx.Config.ProjectRoot, bustedArgs); err != nil {
+					if err := plan.RunTests(ctx, bustedArgs); err != nil {
 						res.Err = err
 						res.Failed = 1
 					} else {
@@ -492,158 +457,21 @@ func newDoctorCmd() *cobra.Command {
 			log.Info("Running environment checks")
 			log.Divider()
 
-			allOK := true
-			appCtx, setupErr := app.Setup(currentFlags())
-			var resolvedKV *versions.KongVersion
-			var licenseStatus app.LicenseStatus
-			var licenseErr error
-
-			// 1. Docker
-			if setupErr == nil {
-				info, err := appCtx.DockerClient().Info(context.Background())
-				if err != nil {
-					log.Error("Docker daemon not reachable", "err", err)
-					allOK = false
-				} else {
-					host := os.Getenv("DOCKER_HOST")
-					if host == "" {
-						host = "/var/run/docker.sock"
-					}
-					log.Success("Docker daemon running", "server", info.ServerVersion, "socket", host)
-				}
-			} else {
-				log.Error("Docker daemon: could not connect", "err", setupErr)
-				allOK = false
+			appCtx, err := app.Setup(currentFlags())
+			if err != nil {
+				log.Error("Environment setup failed — cannot run checks", "err", err)
+				log.Divider()
+				log.Error("Some checks failed — see above for details")
+				return fmt.Errorf("doctor found issues")
 			}
 
-			// 2. UID
-			if setupErr == nil {
-				uid := runtime.ResolveUID(appCtx.Config.Runtime.UID, appCtx.Config.Runtime.GID)
-				log.Success("Host UID/GID detected", "uid", uid)
-			}
+			ctx, cancel := sigctx()
+			defer cancel()
 
-			// 3. Version registry
-			if setupErr == nil {
-				all := appCtx.Registry().All()
-				vers := make([]string, len(all))
-				for i, kv := range all {
-					vers[i] = kv.Version
-				}
-				log.Success("Version registry loaded", "count", len(all), "versions", strings.Join(vers, ", "))
-			}
-
-			// 4. Kong license
-			if setupErr == nil {
-				licenseStatus, licenseErr = app.InspectLicense(appCtx.Config)
-				switch {
-				case licenseErr != nil:
-					log.Error("Gateway license invalid", "err", licenseErr)
-					allOK = false
-				case licenseStatus.Source != "":
-					log.Success("Gateway license resolved", "source", licenseStatus.Source, "bytes", licenseStatus.Bytes)
-				default:
-					log.Warn("Gateway license not configured (OSS mode only)")
-				}
-			}
-
-			// 5. Config file
-			if setupErr == nil {
-				if appCtx.ConfigMeta.ConfigFileFound {
-					log.Success("Config file found", "path", appCtx.ConfigMeta.ConfigFilePath)
-				} else {
-					log.Warn("No koda.yaml found — using defaults", "path", config.ConfigPath(appCtx.Config.ProjectRoot))
-					log.Infof("Run 'koda init' to create one")
-				}
-				log.Info("Active config",
-					"version", appCtx.Config.Gateway.Version,
-					"edition", appCtx.Config.Gateway.Edition,
-					"image", appCtx.Config.Gateway.Image,
-				)
-			}
-
-			// 6. Custom CA certificate
-			if setupErr == nil {
-				if !appCtx.Trust.Enabled {
-					log.Info("Custom CA certificate not configured")
-				} else {
-					fingerprint := appCtx.Trust.Digest
-					if len(fingerprint) > 12 {
-						fingerprint = fingerprint[:12]
-					}
-					log.Success("Custom CA certificate valid", "path", appCtx.Trust.ResolvedPath, "sha256", fingerprint)
-				}
-			}
-
-			// 7. Assets
-			if setupErr == nil {
-				resolved, resolvedErr := appCtx.ResolveVersion()
-				resolvedKV = resolved
-				if resolvedErr != nil {
-					log.Error("Could not resolve Kong version", "err", resolvedErr)
-					allOK = false
-				} else {
-					edition := assets.EditionOSS
-					if strings.EqualFold(appCtx.Config.Gateway.Edition, "enterprise") {
-						edition = assets.EditionEnterprise
-					}
-					det := assets.DetectSource(assets.DetectInput{
-						Source:      strings.ToLower(strings.TrimSpace(appCtx.Config.Assets.Source)),
-						Ref:         strings.TrimSpace(appCtx.Config.Assets.Ref),
-						Path:        strings.TrimSpace(appCtx.Config.Assets.Path),
-						IsDevEE:     resolvedKV.Version == versions.DevelopmentEEVersionAlias,
-						IsDevAlias:  resolvedKV.IsDevelopmentAlias(),
-						Edition:     edition,
-						ProjectPath: appCtx.Config.ProjectRoot,
-					})
-					sourceSuffix := ""
-					if det.Source == assets.SourceLocal {
-						sourceSuffix = ":" + det.Mode.String()
-					}
-					log.Info("Assets source", "source", string(det.Source)+sourceSuffix, "reason", det.Reason)
-
-					runtimeEnv, envErr := appCtx.MakeEnvironment(context.Background(), resolvedKV)
-					if envErr != nil {
-						log.Error("Could not prepare runtime environment", "err", envErr)
-						allOK = false
-					} else if err := validateAssetsForBuild(context.Background(), runtimeEnv); err != nil {
-						log.Error("Configured test assets invalid", "err", err)
-						allOK = false
-					} else {
-						log.Success("Configured test assets validated")
-					}
-				}
-			}
-
-			// 8. EE checks
-			if setupErr == nil && appCtx.Config.Gateway.Edition == "enterprise" {
-				var resolvedErr error
-				if resolvedKV == nil {
-					resolvedKV, resolvedErr = appCtx.ResolveVersion()
-				}
-				if resolvedErr == nil && resolvedKV != nil {
-					eeImg := appCtx.Config.Gateway.Image
-					if eeImg == "" {
-						eeImg = resolvedKV.ImageRef("enterprise")
-					}
-					if eeImg != ":" {
-						log.Success("EE image configured", "image", eeImg)
-					} else {
-						log.Error("EE image not configured", "version", resolvedKV.Version)
-						allOK = false
-					}
-				} else {
-					log.Error("Could not resolve Kong version from configured image", "err", resolvedErr)
-					allOK = false
-				}
-				if licenseStatus.Source == "" {
-					log.Error("Enterprise edition selected but no gateway license is configured")
-					allOK = false
-				}
-				if licenseErr != nil {
-					log.Error("Enterprise edition selected but the configured gateway license is invalid")
-					allOK = false
-				}
-			}
+			// PrepareDoctor returns a partial plan even when version resolution
+			// fails — Execute skips checks that require a resolved version.
+			plan, _ := appCtx.PrepareDoctor(ctx)
+			allOK, _ := plan.Execute(ctx)
 
 			log.Divider()
 			if allOK {
@@ -704,63 +532,15 @@ Examples:
 			}
 			ctx, cancel := sigctx()
 			defer cancel()
-			runtimeEnv, err := appCtx.MakeEnvironment(ctx, kv)
+			plan, err := appCtx.PrepareBuild(ctx, kv, app.BuildOptions{
+				NoCache:        noCache,
+				Force:          force,
+				DockerfilePath: dockerfilePath,
+			})
 			if err != nil {
 				return err
 			}
-			effectiveNoCache := noCache || force
-
-			baseImg := appCtx.Config.Gateway.Image
-			if baseImg == "" {
-				if !kv.HasImageForEdition(appCtx.Config.Gateway.Edition) {
-					return fmt.Errorf("no %s image configured for Kong %s", appCtx.Config.Gateway.Edition, kv.Version)
-				}
-				baseImg = kv.ImageRef(appCtx.Config.Gateway.Edition)
-			}
-
-			log.Step("Pulling base image %s", baseImg)
-			if err := pullImageForBuild(ctx, appCtx.DockerClient(), baseImg); err != nil {
-				return fmt.Errorf("pulling base image: %w", err)
-			}
-
-			warnInvalidAssetsForBuild(ctx, runtimeEnv)
-
-			testImg := runtimeEnv.ResolveTestImage()
-
-			resolvedDockerfilePath := dockerfilePath
-			if resolvedDockerfilePath == "" {
-				resolvedDockerfilePath = runtimeEnv.ResolveDockerfile(force)
-			}
-
-			log.Info("Building test image",
-				"kong", kv.Version,
-				"edition", appCtx.Config.Gateway.Edition,
-				"base", baseImg,
-				"test", testImg,
-				"no-cache", effectiveNoCache,
-				"force", force,
-			)
-
-			if effectiveNoCache && builder.ImageExists(ctx, appCtx.DockerClient(), testImg) {
-				log.Step("Removing cached image %s (forced rebuild)", testImg)
-				if _, err := appCtx.DockerClient().ImageRemove(ctx, testImg, image.RemoveOptions{Force: true}); err != nil {
-					log.Warnf("Could not remove %s: %v", testImg, err)
-				}
-			}
-
-			if err := builder.BuildTestImage(ctx, appCtx.DockerClient(), builder.ImageSpec{
-					BaseImage:      baseImg,
-					TestImage:      testImg,
-					DockerfilePath: resolvedDockerfilePath,
-					Trust:          appCtx.Trust.Build,
-				}, effectiveNoCache); err != nil {
-				log.ClassifyError(err)
-				return err
-			}
-
-			log.Success("Test image ready", "image", testImg)
-			log.Infof("Run 'koda run' to execute tests with this image")
-			return nil
+			return plan.Execute(ctx)
 		},
 	}
 
@@ -768,20 +548,6 @@ Examples:
 	cmd.Flags().BoolVarP(&force, "force", "f", false, "Force a rebuild without Docker cache; also refreshes versions/{version}/Dockerfile.test")
 	cmd.Flags().StringVar(&dockerfilePath, "dockerfile", "", "Path to a custom Dockerfile (default: embedded Dockerfile.test)")
 	return cmd
-}
-
-func pullImageForBuild(ctx context.Context, cli *dockerclient.Client, ref string) error {
-	_, _, err := cli.ImageInspectWithRaw(ctx, ref)
-	if err == nil {
-		log.Debugf("Image %s found in local cache", ref)
-		return nil
-	}
-	reader, err := cli.ImagePull(ctx, ref, image.PullOptions{})
-	if err != nil {
-		return err
-	}
-	defer reader.Close()
-	return log.StreamPullOutput(reader, ref)
 }
 
 func newInitCmd() *cobra.Command {
