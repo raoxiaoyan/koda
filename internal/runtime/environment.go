@@ -150,8 +150,8 @@ func (e *Environment) Up(ctx context.Context, projectPath string) error {
 		return fmt.Errorf("building test image: %w", err)
 	}
 
-	log.Step("Preparing Kong runtime volume %s", e.runtimeVolumeName())
-	if err := e.prepareRuntimeVolume(ctx); err != nil {
+	log.Step("Resetting Kong runtime volume %s", e.runtimeVolumeName())
+	if err := e.clearRuntimeVolume(ctx); err != nil {
 		return fmt.Errorf("runtime volume: %w", err)
 	}
 

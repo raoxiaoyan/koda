@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/kong/koda/internal/cacert"
-	"github.com/kong/koda/internal/config"
 	"github.com/kong/koda/internal/trust"
 	"github.com/kong/koda/internal/versions"
 )
@@ -24,9 +23,6 @@ func TestCustomCACertIntegration(t *testing.T) {
 
 	t.Run("cert mounted at correct target", func(t *testing.T) {
 		e := &Environment{
-			cfg: &config.ProjectConfig{
-				KongConfig: config.KongEnvConfig{Env: make(map[string]string)},
-			},
 			kv: &versions.KongVersion{},
 			trust: trust.TrustResolution{
 				Run: trust.RuntimeTrustSpec{
@@ -65,10 +61,8 @@ func TestCustomCACertIntegration(t *testing.T) {
 		}
 
 		e := &Environment{
-			cfg: &config.ProjectConfig{
-				KongConfig: config.KongEnvConfig{Env: make(map[string]string)},
-			},
-			kv: &versions.KongVersion{},
+			spec: RuntimeSpec{KongEnvOverrides: make(map[string]string)},
+			kv:   &versions.KongVersion{},
 			trust: trust.TrustResolution{
 				Run: trust.RuntimeTrustSpec{
 					Enabled:   true,
@@ -79,7 +73,7 @@ func TestCustomCACertIntegration(t *testing.T) {
 		}
 		e.kv.Env.Defaults = make(map[string]string)
 
-		env := toEnvMap(e.buildKongEnv(nil))
+		env := buildEnvMap(e.buildKongEnv(nil))
 
 		expected := map[string]string{
 			"SSL_CERT_FILE":       cacert.RuntimeMountPath,
@@ -97,15 +91,13 @@ func TestCustomCACertIntegration(t *testing.T) {
 
 	t.Run("SSL env vars absent when trust disabled", func(t *testing.T) {
 		e := &Environment{
-			cfg: &config.ProjectConfig{
-				KongConfig: config.KongEnvConfig{Env: make(map[string]string)},
-			},
+			spec:  RuntimeSpec{KongEnvOverrides: make(map[string]string)},
 			kv:    &versions.KongVersion{},
 			trust: trust.TrustResolution{}, // Enabled=false
 		}
 		e.kv.Env.Defaults = make(map[string]string)
 
-		env := toEnvMap(e.buildKongEnv(nil))
+		env := buildEnvMap(e.buildKongEnv(nil))
 
 		for _, varName := range cacert.RuntimeEnvKeys() {
 			if _, ok := env[varName]; ok {

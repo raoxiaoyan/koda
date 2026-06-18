@@ -158,10 +158,13 @@ func (e *Environment) copyAssetsToVolume(ctx context.Context) error {
 	syncImage := e.assetsSyncImage()
 	containerName := e.ns.ContainerName("assets-sync")
 	e.removeContainer(ctx, containerName) //nolint:errcheck
+	// Use a shell so we can both copy files and chmod the volume root in a
+	// single container lifecycle. The chmod makes /volume (→ /kong) writable
+	// by non-root UIDs so tests can create /kong/servroot-cp, /kong/servroot_mock, etc.
 	resp, err := e.cli.ContainerCreate(ctx, &container.Config{
 		Image: syncImage,
 		User:  "root",
-		Cmd:   []string{"true"},
+		Cmd:   []string{"sh", "-c", "chmod 0777 /volume"},
 	}, &container.HostConfig{
 		Mounts: []mount.Mount{{
 			Type:   mount.TypeVolume,
@@ -174,7 +177,24 @@ func (e *Environment) copyAssetsToVolume(ctx context.Context) error {
 	}
 	defer e.cli.ContainerRemove(context.Background(), resp.ID, container.RemoveOptions{Force: true}) //nolint:errcheck
 
-	return e.cli.CopyToContainer(ctx, resp.ID, "/volume", archive, dockertypes.CopyToContainerOptions{})
+	if err := e.cli.CopyToContainer(ctx, resp.ID, "/volume", archive, dockertypes.CopyToContainerOptions{}); err != nil {
+		return err
+	}
+
+	// Start the container so it runs the chmod command, then wait for exit.
+	if err := e.cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
+		return err
+	}
+	statusCh, errCh := e.cli.ContainerWait(ctx, resp.ID, container.WaitConditionNotRunning)
+	select {
+	case err := <-errCh:
+		return fmt.Errorf("chmod /volume: %w", err)
+	case status := <-statusCh:
+		if status.StatusCode != 0 {
+			return fmt.Errorf("chmod /volume exited with code %d", status.StatusCode)
+		}
+	}
+	return nil
 }
 
 func tarDirectory(root string) (io.ReadCloser, error) {

@@ -97,11 +97,24 @@ func TestKongMountsUseAssetsVolume(t *testing.T) {
 	}
 
 	mounts := env.kongMounts("/tmp/plugin", true)
-	if len(mounts) != 3 {
-		t.Fatalf("expected 3 mounts, got %d", len(mounts))
+	if len(mounts) != 4 {
+		t.Fatalf("expected 4 mounts, got %d", len(mounts))
 	}
 
-	assetsMount := mounts[2]
+	// mounts[0]: /custom-plugin bind mount
+	if mounts[0].Type != mount.TypeBind || mounts[0].Source != "/tmp/plugin" || mounts[0].Target != "/custom-plugin" {
+		t.Fatalf("expected /custom-plugin bind mount first, got %#v", mounts[0])
+	}
+	// mounts[1]: /kong-plugin bind mount (pongo compat)
+	if mounts[1].Type != mount.TypeBind || mounts[1].Source != "/tmp/plugin" || mounts[1].Target != "/kong-plugin" {
+		t.Fatalf("expected /kong-plugin bind mount second, got %#v", mounts[1])
+	}
+	// mounts[2]: servroot runtime volume
+	if mounts[2].Type != mount.TypeVolume || mounts[2].Source != env.runtimeVolumeName() {
+		t.Fatalf("expected runtime volume mount third, got %#v", mounts[2])
+	}
+	// mounts[3]: assets volume (read-write so tests can create servroot-cp etc.)
+	assetsMount := mounts[3]
 	if assetsMount.Type != mount.TypeVolume {
 		t.Fatalf("expected assets mount type %q, got %q", mount.TypeVolume, assetsMount.Type)
 	}
@@ -111,14 +124,8 @@ func TestKongMountsUseAssetsVolume(t *testing.T) {
 	if assetsMount.Target != "/kong" {
 		t.Fatalf("expected assets target /kong, got %q", assetsMount.Target)
 	}
-	if !assetsMount.ReadOnly {
-		t.Fatalf("expected assets volume to be mounted read-only")
-	}
-	if mounts[0].Type != mount.TypeBind || mounts[0].Source != "/tmp/plugin" {
-		t.Fatalf("expected plugin bind mount to remain first, got %#v", mounts[0])
-	}
-	if mounts[1].Type != mount.TypeVolume || mounts[1].Source != env.runtimeVolumeName() {
-		t.Fatalf("expected runtime volume mount to remain second, got %#v", mounts[1])
+	if assetsMount.ReadOnly {
+		t.Fatalf("expected assets volume to be mounted read-write so tests can create /kong/servroot-cp, /kong/servroot_mock, etc.")
 	}
 }
 

@@ -73,3 +73,68 @@ jobs:
       - name: Smoke down (test run)
         if: always()
         run: ./bin/koda down -C "$PWD/fixtures/cli-smoke-plugin" --edition oss --kong-version 3.9.0
+
+      - name: Prepare KODA_PROJECT fallback
+        shell: bash
+        run: |
+          set -euo pipefail
+          fallback_root="$(mktemp -d "$PWD/.tmp-koda-fallback-XXXXXX")"
+          plugin_root="$(mktemp -d)"
+          cp -R "$PWD/fixtures/cli-smoke-plugin/." "$plugin_root"
+          rm "$plugin_root/koda.yaml"
+          cp "$PWD/license.json" "$fallback_root/license.json"
+          cat >"$fallback_root/koda.yaml" <<'EOF'
+          version: "2.0"
+          project: "koda-koda-project-fallback"
+
+          gateway:
+            version: "3.9.1.0"
+            edition: "enterprise"
+            license_path: "./license.json"
+
+          services:
+            postgres: true
+
+          plugins:
+            - name: "koda-smoke"
+              type: "lua"
+              path: "."
+
+          test:
+            spec_dir: "spec"
+
+          output:
+            show_error_log: true
+            error_log_tail: 50
+          EOF
+          {
+            echo "KODA_FALLBACK_CONFIG_ROOT=$fallback_root"
+            echo "KODA_FALLBACK_PLUGIN_ROOT=$plugin_root"
+          } >>"$GITHUB_ENV"
+
+      - name: KODA_PROJECT fallback run succeeds
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$KODA_FALLBACK_CONFIG_ROOT"
+          export KODA_PROJECT="$KODA_FALLBACK_PLUGIN_ROOT"
+          "$GITHUB_WORKSPACE/bin/koda" run -- --output=gtest spec/01-smoke_spec.lua
+
+      - name: KODA_PROJECT fallback up succeeds after prior run
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$KODA_FALLBACK_CONFIG_ROOT"
+          export KODA_PROJECT="$KODA_FALLBACK_PLUGIN_ROOT"
+          "$GITHUB_WORKSPACE/bin/koda" up
+
+      - name: KODA_PROJECT fallback down
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${KODA_FALLBACK_CONFIG_ROOT:-}" && -n "${KODA_FALLBACK_PLUGIN_ROOT:-}" ]]; then
+            cd "$KODA_FALLBACK_CONFIG_ROOT"
+            export KODA_PROJECT="$KODA_FALLBACK_PLUGIN_ROOT"
+            "$GITHUB_WORKSPACE/bin/koda" down || true
+          fi
