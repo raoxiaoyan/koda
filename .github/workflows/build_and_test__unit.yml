@@ -22,3 +22,6 @@ jobs:
 
       - name: Run Go tests
         run: go test ./...
+
+      - name: Runtime integration regression (KODA_PROJECT fallback run/up)
+        run: go test -tags=integration ./internal/runtime -run TestKODAProjectFallbackRunThenUpKeepsMigrationsHealthy -count=1

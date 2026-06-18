@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/kong/koda/internal/config"
 )
 
 // ── loadConfigWithFallback ───────────────────────────────────────────────────
@@ -74,6 +76,110 @@ func TestLoadConfigWithFallbackNoFallbackWhenDisabled(t *testing.T) {
 		t.Fatal("expected no config to be found when fallback is disabled")
 	}
 	_ = cfg
+}
+
+func TestResolveVersionsDirUsesConfigDirectoryFallback(t *testing.T) {
+	projectDir := t.TempDir()
+	configDir := t.TempDir()
+	versionsDir := filepath.Join(configDir, "versions")
+	if err := os.MkdirAll(versionsDir, 0755); err != nil {
+		t.Fatalf("mkdir versions: %v", err)
+	}
+	configPath := filepath.Join(configDir, "koda.yaml")
+	if err := os.WriteFile(configPath, []byte("version: \"2.0\"\n"), 0644); err != nil {
+		t.Fatalf("write koda.yaml: %v", err)
+	}
+
+	got := resolveVersionsDir(&config.ProjectConfig{}, projectDir, configPath)
+	if got != versionsDir {
+		t.Fatalf("resolveVersionsDir = %q, want %q", got, versionsDir)
+	}
+}
+
+func TestResolveVersionsDirPrefersConfigDirectoryOverProjectRoot(t *testing.T) {
+	projectDir := t.TempDir()
+	projectVersionsDir := filepath.Join(projectDir, "versions")
+	if err := os.MkdirAll(projectVersionsDir, 0755); err != nil {
+		t.Fatalf("mkdir project versions: %v", err)
+	}
+
+	configDir := t.TempDir()
+	configVersionsDir := filepath.Join(configDir, "versions")
+	if err := os.MkdirAll(configVersionsDir, 0755); err != nil {
+		t.Fatalf("mkdir config versions: %v", err)
+	}
+	configPath := filepath.Join(configDir, "koda.yaml")
+	if err := os.WriteFile(configPath, []byte("version: \"2.0\"\n"), 0644); err != nil {
+		t.Fatalf("write koda.yaml: %v", err)
+	}
+
+	got := resolveVersionsDir(&config.ProjectConfig{}, projectDir, configPath)
+	if got != configVersionsDir {
+		t.Fatalf("resolveVersionsDir = %q, want %q", got, configVersionsDir)
+	}
+}
+
+func TestResolveWithKODAProjectUsesFallbackConfigVersionsDir(t *testing.T) {
+	projectDir := t.TempDir()
+	projectVersionsDir := filepath.Join(projectDir, "versions")
+	if err := os.MkdirAll(projectVersionsDir, 0755); err != nil {
+		t.Fatalf("mkdir project versions: %v", err)
+	}
+	configDir := t.TempDir()
+	configPath := filepath.Join(configDir, "koda.yaml")
+	versionsDir := filepath.Join(configDir, "versions")
+
+	if err := os.MkdirAll(versionsDir, 0755); err != nil {
+		t.Fatalf("mkdir versions: %v", err)
+	}
+	if err := os.WriteFile(configPath, []byte("version: \"2.0\"\ngateway:\n  version: \"3.9.1.0\"\n"), 0644); err != nil {
+		t.Fatalf("write koda.yaml: %v", err)
+	}
+
+	prevWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	if err := os.Chdir(configDir); err != nil {
+		t.Fatalf("chdir: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chdir(prevWD)
+	})
+	t.Setenv("KODA_PROJECT", projectDir)
+
+	rc, meta, err := Resolve(Flags{})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if rc.ProjectRoot != projectDir {
+		t.Fatalf("ProjectRoot = %q, want %q", rc.ProjectRoot, projectDir)
+	}
+	wantInfo, err := os.Stat(configPath)
+	if err != nil {
+		t.Fatalf("stat want config: %v", err)
+	}
+	gotInfo, err := os.Stat(rc.ConfigFile)
+	if err != nil {
+		t.Fatalf("stat got config: %v", err)
+	}
+	if !os.SameFile(wantInfo, gotInfo) {
+		t.Fatalf("ConfigFile = %q, want same file as %q", rc.ConfigFile, configPath)
+	}
+	wantVersionsInfo, err := os.Stat(versionsDir)
+	if err != nil {
+		t.Fatalf("stat want versions dir: %v", err)
+	}
+	gotVersionsInfo, err := os.Stat(rc.VersionsDir)
+	if err != nil {
+		t.Fatalf("stat got versions dir: %v", err)
+	}
+	if !os.SameFile(wantVersionsInfo, gotVersionsInfo) {
+		t.Fatalf("VersionsDir = %q, want same directory as %q", rc.VersionsDir, versionsDir)
+	}
+	if !meta.configMeta.ConfigFileFound {
+		t.Fatal("expected fallback config to be found")
+	}
 }
 
 // ── parseAssetsShortcut ──────────────────────────────────────────────────────

@@ -124,7 +124,7 @@ func Resolve(flags Flags) (ResolvedConfig, resolveMetadata, error) {
 	}
 
 	// ── 8. Versions dir ──────────────────────────────────────────────────────
-	versionsDir := resolveVersionsDir(cfg, projectRoot)
+	versionsDir := resolveVersionsDir(cfg, projectRoot, meta.ConfigFilePath)
 
 	// ── 9. Docker host ───────────────────────────────────────────────────────
 	dockerHost := os.Getenv("DOCKER_HOST")
@@ -249,15 +249,26 @@ func loadConfigWithFallback(projectPath, cwd string, allowFallback bool) (*confi
 	return cfg, meta, nil
 }
 
-func resolveVersionsDir(cfg *config.ProjectConfig, projectRoot string) string {
+func resolveVersionsDir(cfg *config.ProjectConfig, projectRoot, configFilePath string) string {
 	if dir := os.Getenv("KODA_VERSIONS_DIR"); dir != "" {
+		log.Debugf("Versions dir from KODA_VERSIONS_DIR: %s", dir)
 		return dir
 	}
 	if cfg.KodaVersionsDir != "" {
 		log.Debugf("Versions dir from koda.yaml: %s", cfg.KodaVersionsDir)
 		return cfg.KodaVersionsDir
 	}
+	if configFilePath != "" {
+		configDir := filepath.Dir(configFilePath)
+		if configDir != projectRoot {
+			if dir, err := findVersionsDir(configDir); err == nil {
+				log.Debugf("Versions dir discovered from config directory %s: %s", configDir, dir)
+				return dir
+			}
+		}
+	}
 	if dir, err := findVersionsDir(projectRoot); err == nil {
+		log.Debugf("Versions dir discovered from project root %s: %s", projectRoot, dir)
 		return dir
 	}
 	log.Debug("Versions dir not found on disk, using embedded versions registry")

@@ -136,6 +136,17 @@ func kongMountsFrom(projectPath string, pluginReadOnly bool, assetsDir, assetsVo
 			Target:   "/custom-plugin",
 			ReadOnly: pluginReadOnly,
 		},
+		// /kong-plugin is a pongo convention: some test spec files embed
+		// absolute paths like "/kong-plugin/spec/fixtures/..." in nginx
+		// config snippets (e.g. hybrid-mode proxy_ssl_certificate directives).
+		// Mounting the plugin at both /custom-plugin and /kong-plugin keeps
+		// those hardcoded paths working without modifying the spec files.
+		{
+			Type:     mount.TypeBind,
+			Source:   projectPath,
+			Target:   "/kong-plugin",
+			ReadOnly: pluginReadOnly,
+		},
 		{
 			Type:   mount.TypeVolume,
 			Source: volumeName,
@@ -150,12 +161,45 @@ func kongMountsFrom(projectPath string, pluginReadOnly bool, assetsDir, assetsVo
 	// Colima do not need direct access to the cache path.
 	if assetsDir != "" {
 		log.Debugf("Mounting test assets volume %s", assetsVolumeName)
+		// The volume is writable so tests can create subdirectories such as
+		// /kong/servroot-cp (hybrid mode) and /kong/servroot_mock (http_mock
+		// helper). In pongo /kong was a live writable bind mount; keeping it
+		// writable here preserves that behaviour. The assets sync descriptor is
+		// stored separately and is not affected by test writes, so re-sync
+		// triggers correctly when the upstream source changes.
 		mounts = append(mounts, mount.Mount{
-			Type:     mount.TypeVolume,
-			Source:   assetsVolumeName,
-			Target:   "/kong",
-			ReadOnly: true,
+			Type:   mount.TypeVolume,
+			Source: assetsVolumeName,
+			Target: "/kong",
 		})
+
+		// Overlay the plugin's spec/fixtures into /kong/spec/fixtures so that
+		// pongo-style nginx config paths ("/kong/servroot/../spec/fixtures/")
+		// resolve correctly. In pongo the plugin lived at /kong; koda keeps it
+		// at /custom-plugin, so without this overlay plugin cert files are
+		// invisible to nginx.
+		//
+		// A plain shadow of /kong/spec/fixtures would remove Kong's own fixtures
+		// (e.g. kong_clustering.crt needed by bin/busted). Instead, we build a
+		// merged directory on the host that symlinks both sets of entries, then
+		// bind-mount that merged view at /kong/spec/fixtures.
+		if projectPath != "" {
+			pluginFixtures := filepath.Join(projectPath, "spec", "fixtures")
+			if info, err := os.Stat(pluginFixtures); err == nil && info.IsDir() {
+				kongFixtures := filepath.Join(assetsDir, "spec", "fixtures")
+				merged, mergeErr := mergeSpecFixturesDirs(kongFixtures, pluginFixtures)
+				if mergeErr != nil {
+					log.Warnf("Could not merge spec/fixtures, plugin certs may be missing: %v", mergeErr)
+				} else {
+					log.Debugf("Mounting merged spec/fixtures at /kong/spec/fixtures (%s + %s)", kongFixtures, pluginFixtures)
+					mounts = append(mounts, mount.Mount{
+						Type:   mount.TypeBind,
+						Source: merged,
+						Target: "/kong/spec/fixtures",
+					})
+				}
+			}
+		}
 	} else {
 		log.Debugf("Skipping /kong mount: assets directory not materialized yet")
 	}
