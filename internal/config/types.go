@@ -139,6 +139,10 @@ type ServicesConfig struct {
 	Cassandra     bool           `yaml:"cassandra" mapstructure:"cassandra"`
 	Grpcbin       bool           `yaml:"grpcbin"   mapstructure:"grpcbin"`
 	CustomCompose map[string]any `yaml:"-"         mapstructure:"-"`
+	// ComposeFiles holds absolute paths to external Docker Compose files loaded
+	// via services.compose_files in koda.yaml. Paths are resolved relative to
+	// the koda.yaml directory at parse time.
+	ComposeFiles []string `yaml:"-" mapstructure:"-"`
 }
 
 // KongEnvConfig holds extra environment variables injected into Kong containers.

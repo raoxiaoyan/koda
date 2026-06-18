@@ -1,0 +1,11 @@
+version: "2.0"
+project: "koda-compose-files-plugin"
+
+gateway:
+  version: "3.9.0"
+  edition: "oss"
+
+services:
+  postgres: false
+  compose_files:
+    - ./services/echoserver.yml

@@ -303,6 +303,98 @@ func TestParseAssetsShortcutRejectsUnknownSource(t *testing.T) {
 	}
 }
 
+func TestLoadParsesComposeFiles(t *testing.T) {
+	projectDir := t.TempDir()
+
+	// Write two stub compose files that the loader must stat.
+	f1 := filepath.Join(projectDir, "services", "a.yml")
+	f2 := filepath.Join(projectDir, "services", "b.yml")
+	if err := os.MkdirAll(filepath.Dir(f1), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	for _, p := range []string{f1, f2} {
+		if err := os.WriteFile(p, []byte("services: {}\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+	}
+
+	configText := "version: \"2.0\"\nservices:\n  compose_files:\n    - ./services/a.yml\n    - ./services/b.yml\n"
+	if err := os.WriteFile(filepath.Join(projectDir, "koda.yaml"), []byte(configText), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	cfg, _, err := Load(projectDir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.Services.ComposeFiles) != 2 {
+		t.Fatalf("expected 2 compose files, got %d: %v", len(cfg.Services.ComposeFiles), cfg.Services.ComposeFiles)
+	}
+	if cfg.Services.ComposeFiles[0] != f1 {
+		t.Errorf("ComposeFiles[0] = %q, want %q", cfg.Services.ComposeFiles[0], f1)
+	}
+	if cfg.Services.ComposeFiles[1] != f2 {
+		t.Errorf("ComposeFiles[1] = %q, want %q", cfg.Services.ComposeFiles[1], f2)
+	}
+}
+
+func TestLoadRejectsComposeFileNotFound(t *testing.T) {
+	projectDir := t.TempDir()
+	configText := "version: \"2.0\"\nservices:\n  compose_files:\n    - ./missing.yml\n"
+	if err := os.WriteFile(filepath.Join(projectDir, "koda.yaml"), []byte(configText), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	_, _, err := Load(projectDir)
+	if err == nil {
+		t.Fatal("expected missing compose file to fail")
+	}
+	if !strings.Contains(err.Error(), "file not found") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestLoadRejectsComposeFilesNotAList(t *testing.T) {
+	projectDir := t.TempDir()
+	configText := "version: \"2.0\"\nservices:\n  compose_files: \"not-a-list\"\n"
+	if err := os.WriteFile(filepath.Join(projectDir, "koda.yaml"), []byte(configText), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	_, _, err := Load(projectDir)
+	if err == nil {
+		t.Fatal("expected non-list compose_files to fail")
+	}
+	if !strings.Contains(err.Error(), "must be a list") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestLoadComposeFilesCoexistsWithCustom(t *testing.T) {
+	projectDir := t.TempDir()
+
+	extFile := filepath.Join(projectDir, "extra.yml")
+	if err := os.WriteFile(extFile, []byte("services: {}\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	configText := "version: \"2.0\"\nservices:\n  compose_files:\n    - ./extra.yml\n  custom:\n    sidecar:\n      image: nginx:alpine\n"
+	if err := os.WriteFile(filepath.Join(projectDir, "koda.yaml"), []byte(configText), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	cfg, _, err := Load(projectDir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.Services.ComposeFiles) != 1 {
+		t.Fatalf("expected 1 compose file, got %d", len(cfg.Services.ComposeFiles))
+	}
+	if _, ok := cfg.Services.CustomCompose["sidecar"]; !ok {
+		t.Fatalf("expected inline custom service 'sidecar' to be parsed")
+	}
+}
+
 func TestLoadRejectsDirectServicesEntry(t *testing.T) {
 	projectDir := t.TempDir()
 	configPath := filepath.Join(projectDir, "koda.yaml")

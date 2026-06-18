@@ -179,6 +179,7 @@ func Resolve(flags Flags) (ResolvedConfig, resolveMetadata, error) {
 			Cassandra:     cfg.Services.Cassandra,
 			Grpcbin:       cfg.Services.Grpcbin,
 			CustomCompose: cfg.Services.CustomCompose,
+			ComposeFiles:  cfg.Services.ComposeFiles,
 		},
 		KongEnv: KongEnvInput{
 			Env:           cfg.KongConfig.Env,

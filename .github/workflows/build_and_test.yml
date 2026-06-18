@@ -32,3 +32,6 @@ jobs:
 
   pluginserver:
     uses: ./.github/workflows/build_and_test__pluginserver.yml
+
+  compose-files:
+    uses: ./.github/workflows/build_and_test__compose_files.yml

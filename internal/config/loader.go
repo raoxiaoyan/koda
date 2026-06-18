@@ -79,11 +79,16 @@ func Load(projectRoot string) (*ProjectConfig, LoadMetadata, error) {
 		return nil, meta, fmt.Errorf("parsing koda.yaml: %w", err)
 	}
 
-	customCompose, err := normalizeCustomServices(raw["services"])
+	configDir := ""
+	if meta.ConfigFilePath != "" {
+		configDir = filepath.Dir(meta.ConfigFilePath)
+	}
+	customCompose, composeFiles, err := normalizeCustomServices(raw["services"], configDir)
 	if err != nil {
 		return nil, meta, fmt.Errorf("parsing services: %w", err)
 	}
 	cfg.Services.CustomCompose = customCompose
+	cfg.Services.ComposeFiles = composeFiles
 	if err := normalizeAssetsConfig(cfg, raw); err != nil {
 		return nil, meta, err
 	}
@@ -146,21 +151,22 @@ func loadRawConfig(configPath string) (map[string]any, error) {
 }
 
 var builtinServiceKeys = map[string]struct{}{
-	"postgres":  {},
-	"redis":     {},
-	"cassandra": {},
-	"grpcbin":   {},
-	"custom":    {},
+	"postgres":      {},
+	"redis":         {},
+	"cassandra":     {},
+	"grpcbin":       {},
+	"custom":        {},
+	"compose_files": {},
 }
 
-func normalizeCustomServices(rawServices any) (map[string]any, error) {
+func normalizeCustomServices(rawServices any, configDir string) (map[string]any, []string, error) {
 	if rawServices == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	servicesMap, ok := rawServices.(map[string]any)
 	if !ok {
-		return nil, fmt.Errorf("services must be a mapping")
+		return nil, nil, fmt.Errorf("services must be a mapping")
 	}
 
 	unsupported := make([]string, 0, len(servicesMap))
@@ -172,10 +178,49 @@ func normalizeCustomServices(rawServices any) (map[string]any, error) {
 	}
 	sort.Strings(unsupported)
 	if len(unsupported) > 0 {
-		return nil, fmt.Errorf("unsupported services entries %s; define custom services under services.custom.<name>", strings.Join(unsupported, ", "))
+		return nil, nil, fmt.Errorf("unsupported services entries %s; define custom services under services.custom.<name>", strings.Join(unsupported, ", "))
 	}
 
-	return parseCustomComposeServices(servicesMap["custom"])
+	customCompose, err := parseCustomComposeServices(servicesMap["custom"])
+	if err != nil {
+		return nil, nil, err
+	}
+
+	composeFiles, err := parseComposeFiles(servicesMap["compose_files"], configDir)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return customCompose, composeFiles, nil
+}
+
+func parseComposeFiles(raw any, configDir string) ([]string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	list, ok := raw.([]any)
+	if !ok {
+		return nil, fmt.Errorf("services.compose_files must be a list of file paths")
+	}
+	out := make([]string, 0, len(list))
+	for i, entry := range list {
+		p, ok := entry.(string)
+		if !ok {
+			return nil, fmt.Errorf("services.compose_files[%d] must be a string", i)
+		}
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return nil, fmt.Errorf("services.compose_files[%d] must not be empty", i)
+		}
+		if !filepath.IsAbs(p) && configDir != "" {
+			p = filepath.Join(configDir, p)
+		}
+		if _, err := os.Stat(p); err != nil {
+			return nil, fmt.Errorf("services.compose_files[%d] %q: file not found", i, p)
+		}
+		out = append(out, p)
+	}
+	return out, nil
 }
 
 func parseCustomComposeServices(raw any) (map[string]any, error) {

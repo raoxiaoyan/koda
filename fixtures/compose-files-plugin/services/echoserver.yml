@@ -1,0 +1,18 @@
+services:
+  echoserver:
+    image: "nginx:alpine"
+    hostname: "echoserver"
+    ports:
+      - "127.0.0.1:18080:80"
+    networks:
+      - "${NETWORK_NAME}"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:80/ | grep -q 'nginx'"]
+      interval: "2s"
+      timeout: "5s"
+      retries: 10
+
+networks:
+  "${NETWORK_NAME}":
+    external: true
+    name: "${NETWORK_NAME}"

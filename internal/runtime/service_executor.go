@@ -134,22 +134,35 @@ func (s *ServiceExecutor) RunMigrations(ctx context.Context) error {
 // ── Custom compose services ───────────────────────────────────────────────────
 
 // StartCustomServices starts user-defined services via docker compose.
+// It supports both inline services (services.custom) and external compose files
+// (services.compose_files); both are passed to a single docker compose invocation.
 func (s *ServiceExecutor) StartCustomServices(ctx context.Context, projectPath string) error {
-	if len(s.spec.CustomCompose) == 0 {
+	if len(s.spec.ComposeFiles) == 0 && len(s.spec.CustomCompose) == 0 {
 		return nil
 	}
-	log.Step("Starting compose custom services (%d)", len(s.spec.CustomCompose))
+	total := len(s.spec.ComposeFiles) + len(s.spec.CustomCompose)
+	log.Step("Starting compose custom services (%d)", total)
 	return s.startComposeCustomServices(ctx, projectPath)
 }
 
 func (s *ServiceExecutor) startComposeCustomServices(ctx context.Context, projectPath string) error {
-	composeFile, err := s.writeCustomComposeFile(projectPath)
-	if err != nil {
-		return err
-	}
-	defer os.Remove(composeFile)
+	args := []string{"compose"}
 
-	cmd := exec.CommandContext(ctx, "docker", "compose", "-f", composeFile, "--project-name", s.composeProjectName(), "up", "-d", "--wait")
+	for _, f := range s.spec.ComposeFiles {
+		args = append(args, "-f", f)
+	}
+
+	if len(s.spec.CustomCompose) > 0 {
+		composeFile, err := s.writeCustomComposeFile(projectPath)
+		if err != nil {
+			return err
+		}
+		defer os.Remove(composeFile)
+		args = append(args, "-f", composeFile)
+	}
+
+	args = append(args, "--project-name", s.composeProjectName(), "up", "-d", "--wait")
+	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Env = append(os.Environ(),
 		"KODA_PROJECT="+projectPath,
 		"NETWORK_NAME="+s.ns.NetworkName(),
