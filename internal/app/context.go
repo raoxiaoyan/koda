@@ -166,6 +166,7 @@ func (c *Context) buildRuntimeSpec(kv *versions.KongVersion) runtime.RuntimeSpec
 		LicenseData:      rc.Gateway.LicenseData,
 		LicensePath:      rc.Gateway.LicensePath,
 		Postgres:         rc.Services.Postgres,
+		Redis:            rc.Services.Redis,
 		CustomCompose:    rc.Services.CustomCompose,
 		ComposeFiles:     rc.Services.ComposeFiles,
 		KongEnvOverrides: rc.KongEnv.Env,

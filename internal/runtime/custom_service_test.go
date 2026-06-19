@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -96,6 +97,27 @@ func TestCustomComposeSpecExpandsConfiguredNetworks(t *testing.T) {
 	networkDefs := spec["networks"].(map[string]any)
 	if _, ok := networkDefs["external-net"]; !ok {
 		t.Fatalf("expected external network definition, got %#v", networkDefs)
+	}
+}
+
+func TestWriteNetworkBaseFileContainsExternalNetwork(t *testing.T) {
+	svc := ServiceExecutor{ns: Namespace{Base: "koda-test-ns"}}
+	path, err := svc.writeNetworkBaseFile()
+	if err != nil {
+		t.Fatalf("writeNetworkBaseFile: %v", err)
+	}
+	defer os.Remove(path)
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	content := string(data)
+	if !strings.Contains(content, "koda-test-ns") {
+		t.Errorf("expected network name in base file, got:\n%s", content)
+	}
+	if !strings.Contains(content, "external") {
+		t.Errorf("expected external: true in base file, got:\n%s", content)
 	}
 }
 

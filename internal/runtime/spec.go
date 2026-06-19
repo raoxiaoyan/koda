@@ -18,6 +18,8 @@ type RuntimeSpec struct {
 
 	// Postgres indicates whether a PostgreSQL service should be started.
 	Postgres bool
+	// Redis indicates whether a Redis service should be started.
+	Redis bool
 	// CustomCompose is the raw Compose service map for user-defined backing services.
 	CustomCompose map[string]any
 	// ComposeFiles holds absolute paths to external Docker Compose files declared

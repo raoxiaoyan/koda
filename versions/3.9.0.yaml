@@ -13,6 +13,8 @@ dependencies:
   postgres:
     min_version: "13"
     image: "postgres:13-alpine"
+  redis:
+    image: "redis:7.0-alpine"
 
 env:
   deprecated: []

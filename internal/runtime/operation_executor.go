@@ -232,7 +232,7 @@ func (op *OperationExecutor) TailFile(ctx context.Context, projectPath, assetsDi
 		Env:   buildKongEnv(op.spec, op.kv, op.trust, nil),
 	}, &container.HostConfig{
 		Mounts:      kongMountsFrom(projectPath, true, assetsDir, assetsVolName, volumeName, op.trust),
-		NetworkMode: container.NetworkMode(op.ns.NetworkName()),
+		NetworkMode: container.NetworkMode("none"),
 	}, nil, nil, containerName)
 	if err != nil {
 		return "", fmt.Errorf("creating tail container: %w", err)

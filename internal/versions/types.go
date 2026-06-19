@@ -45,6 +45,9 @@ type KongVersion struct {
 			MinVersion string `yaml:"min_version"`
 			Image      string `yaml:"image"`
 		} `yaml:"cassandra"`
+		Redis struct {
+			Image string `yaml:"image"`
+		} `yaml:"redis"`
 	} `yaml:"dependencies"`
 
 	Env struct {
@@ -135,4 +138,12 @@ func (kv *KongVersion) PostgresImage() string {
 		return kv.Dependencies.Postgres.Image
 	}
 	return "postgres:13-alpine"
+}
+
+// RedisImage returns the redis docker image for this Kong version.
+func (kv *KongVersion) RedisImage() string {
+	if kv.Dependencies.Redis.Image != "" {
+		return kv.Dependencies.Redis.Image
+	}
+	return "redis:7.0-alpine"
 }

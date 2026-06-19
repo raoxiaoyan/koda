@@ -11,8 +11,3 @@ services:
       interval: "2s"
       timeout: "5s"
       retries: 10
-
-networks:
-  "${NETWORK_NAME}":
-    external: true
-    name: "${NETWORK_NAME}"
