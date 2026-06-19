@@ -1,0 +1,45 @@
+name: build_and_test / compose-files
+
+# Verifies services.compose_files: an external Docker Compose file is loaded,
+# the service is started under the koda project, correctly networked, and
+# reachable from the host.
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compose-files:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up koda
+        uses: ./.github/actions/setup-koda
+
+      - name: Compose-files up
+        run: ./bin/koda up -C "$PWD/fixtures/compose-files-plugin" --edition oss --kong-version 3.9.0 --assets pongo
+
+      - name: Verify echoserver container
+        shell: bash
+        run: |
+          set -euo pipefail
+          container_name="$(docker ps \
+            --filter 'label=com.docker.compose.service=echoserver' \
+            --format '{{.ID}}' | head -n 1)"
+          test -n "$container_name"
+
+          docker inspect "$container_name" --format '{{index .Config.Labels "com.docker.compose.service"}}' | grep '^echoserver$'
+          docker inspect "$container_name" --format '{{index .Config.Labels "com.docker.compose.project"}}' | grep '^koda-'
+          docker inspect "$container_name" --format '{{.Config.Hostname}}' | grep '^echoserver$'
+          docker inspect "$container_name" --format '{{range $name, $_ := .NetworkSettings.Networks}}{{println $name}}{{end}}' | grep '^koda-'
+          curl -fsS http://127.0.0.1:18080/ | grep -i 'nginx'
+
+      - name: Compose-files down
+        if: always()
+        run: ./bin/koda down -C "$PWD/fixtures/compose-files-plugin" --edition oss --kong-version 3.9.0

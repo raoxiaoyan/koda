@@ -85,6 +85,42 @@ func (s *ServiceExecutor) StartPostgres(ctx context.Context) error {
 	return s.cli.ContainerStart(ctx, name, container.StartOptions{})
 }
 
+// ── Redis ─────────────────────────────────────────────────────────────────────
+
+// StartRedis starts a Redis container for this namespace.
+func (s *ServiceExecutor) StartRedis(ctx context.Context) error {
+	redisImage := s.kv.RedisImage()
+	name := s.ns.ContainerName("redis")
+	removeContainer(ctx, s.cli, name) //nolint:errcheck
+
+	if err := pullImage(ctx, s.cli, redisImage); err != nil {
+		return fmt.Errorf("pulling %s: %w", redisImage, err)
+	}
+
+	_, err := s.cli.ContainerCreate(ctx,
+		&container.Config{
+			Image: redisImage,
+			Healthcheck: &container.HealthConfig{
+				Test:     []string{"CMD-SHELL", "redis-cli ping | grep -q PONG"},
+				Interval: 2 * time.Second,
+				Timeout:  5 * time.Second,
+				Retries:  15,
+			},
+		},
+		&container.HostConfig{NetworkMode: container.NetworkMode(s.ns.NetworkName())},
+		&dockernetwork.NetworkingConfig{
+			EndpointsConfig: map[string]*dockernetwork.EndpointSettings{
+				s.ns.NetworkName(): {Aliases: []string{"redis"}},
+			},
+		},
+		nil, name,
+	)
+	if err != nil {
+		return err
+	}
+	return s.cli.ContainerStart(ctx, name, container.StartOptions{})
+}
+
 // RunMigrations runs Kong migrations bootstrap in a temporary container.
 func (s *ServiceExecutor) RunMigrations(ctx context.Context) error {
 	cmd := s.kv.Migrations.BootstrapCmd
@@ -134,22 +170,48 @@ func (s *ServiceExecutor) RunMigrations(ctx context.Context) error {
 // ── Custom compose services ───────────────────────────────────────────────────
 
 // StartCustomServices starts user-defined services via docker compose.
+// It supports both inline services (services.custom) and external compose files
+// (services.compose_files); both are passed to a single docker compose invocation.
 func (s *ServiceExecutor) StartCustomServices(ctx context.Context, projectPath string) error {
-	if len(s.spec.CustomCompose) == 0 {
+	if len(s.spec.ComposeFiles) == 0 && len(s.spec.CustomCompose) == 0 {
 		return nil
 	}
-	log.Step("Starting compose custom services (%d)", len(s.spec.CustomCompose))
+	total := len(s.spec.ComposeFiles) + len(s.spec.CustomCompose)
+	log.Step("Starting compose custom services (%d)", total)
 	return s.startComposeCustomServices(ctx, projectPath)
 }
 
 func (s *ServiceExecutor) startComposeCustomServices(ctx context.Context, projectPath string) error {
-	composeFile, err := s.writeCustomComposeFile(projectPath)
-	if err != nil {
-		return err
-	}
-	defer os.Remove(composeFile)
+	args := []string{"compose"}
 
-	cmd := exec.CommandContext(ctx, "docker", "compose", "-f", composeFile, "--project-name", s.composeProjectName(), "up", "-d", "--wait")
+	// When loading external compose files, prepend a generated base file that
+	// declares the koda namespace network as external. This lets external files
+	// reference ${NETWORK_NAME} without defining the network themselves (e.g.
+	// pongo-style .pongo/*.yml files).
+	if len(s.spec.ComposeFiles) > 0 {
+		baseFile, err := s.writeNetworkBaseFile()
+		if err != nil {
+			return err
+		}
+		defer os.Remove(baseFile)
+		args = append(args, "-f", baseFile)
+	}
+
+	for _, f := range s.spec.ComposeFiles {
+		args = append(args, "-f", f)
+	}
+
+	if len(s.spec.CustomCompose) > 0 {
+		composeFile, err := s.writeCustomComposeFile(projectPath)
+		if err != nil {
+			return err
+		}
+		defer os.Remove(composeFile)
+		args = append(args, "-f", composeFile)
+	}
+
+	args = append(args, "--project-name", s.composeProjectName(), "up", "-d", "--wait")
+	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Env = append(os.Environ(),
 		"KODA_PROJECT="+projectPath,
 		"NETWORK_NAME="+s.ns.NetworkName(),
@@ -166,6 +228,35 @@ func (s *ServiceExecutor) startComposeCustomServices(ctx context.Context, projec
 		return fmt.Errorf("docker compose up: %w\n%s", err, trimmed)
 	}
 	return nil
+}
+
+// writeNetworkBaseFile writes a minimal compose file that declares the koda
+// namespace network as external. It is prepended to all -f arguments so that
+// external compose files can reference ${NETWORK_NAME} without needing their
+// own top-level networks definition.
+func (s *ServiceExecutor) writeNetworkBaseFile() (string, error) {
+	networkName := s.ns.NetworkName()
+	spec := map[string]any{
+		"networks": map[string]any{
+			networkName: map[string]any{
+				"external": true,
+				"name":     networkName,
+			},
+		},
+	}
+	contents, err := yaml.Marshal(spec)
+	if err != nil {
+		return "", fmt.Errorf("encoding network base file: %w", err)
+	}
+	file, err := os.CreateTemp("", "koda-network-base-*.yaml")
+	if err != nil {
+		return "", fmt.Errorf("creating network base file: %w", err)
+	}
+	defer file.Close()
+	if _, err := file.Write(contents); err != nil {
+		return "", fmt.Errorf("writing network base file: %w", err)
+	}
+	return file.Name(), nil
 }
 
 func (s *ServiceExecutor) composeProjectName() string {

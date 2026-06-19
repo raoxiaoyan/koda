@@ -113,6 +113,7 @@ type ServicesInput struct {
 	Cassandra     bool
 	Grpcbin       bool
 	CustomCompose map[string]any
+	ComposeFiles  []string
 }
 
 // KongEnvInput holds extra Kong environment variables and config file paths.

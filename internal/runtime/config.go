@@ -253,6 +253,11 @@ func buildKongEnv(spec RuntimeSpec, kv *versions.KongVersion, tr trust.TrustReso
 	env["KONG_TEST_PG_PASSWORD"] = env["KONG_PG_PASSWORD"]
 	env["KONG_TEST_PG_DATABASE"] = env["KONG_PG_DATABASE"]
 
+	if spec.Redis {
+		env["KONG_SPEC_TEST_REDIS_HOST"] = "redis"
+		env["KONG_SPEC_TEST_REDIS_PORT"] = "6379"
+	}
+
 	env["KONG_LUA_PACKAGE_PATH"] = strings.Join([]string{
 		"/custom-plugin/?.lua",
 		"/custom-plugin/?/init.lua",

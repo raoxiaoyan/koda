@@ -1,6 +1,8 @@
 package runtime
 
 import (
+	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -95,6 +97,53 @@ func TestCustomComposeSpecExpandsConfiguredNetworks(t *testing.T) {
 	networkDefs := spec["networks"].(map[string]any)
 	if _, ok := networkDefs["external-net"]; !ok {
 		t.Fatalf("expected external network definition, got %#v", networkDefs)
+	}
+}
+
+func TestWriteNetworkBaseFileContainsExternalNetwork(t *testing.T) {
+	svc := ServiceExecutor{ns: Namespace{Base: "koda-test-ns"}}
+	path, err := svc.writeNetworkBaseFile()
+	if err != nil {
+		t.Fatalf("writeNetworkBaseFile: %v", err)
+	}
+	defer os.Remove(path)
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	content := string(data)
+	if !strings.Contains(content, "koda-test-ns") {
+		t.Errorf("expected network name in base file, got:\n%s", content)
+	}
+	if !strings.Contains(content, "external") {
+		t.Errorf("expected external: true in base file, got:\n%s", content)
+	}
+}
+
+func TestStartCustomServicesSkipsWhenBothEmpty(t *testing.T) {
+	svc := ServiceExecutor{
+		ns:   Namespace{Base: "koda-ns"},
+		spec: RuntimeSpec{},
+	}
+	// Should return nil immediately without touching docker.
+	if err := svc.StartCustomServices(context.Background(), "/tmp/plugin"); err != nil {
+		t.Fatalf("expected no error for empty spec, got: %v", err)
+	}
+}
+
+func TestStartCustomServicesRunsWhenOnlyComposeFilesSet(t *testing.T) {
+	svc := ServiceExecutor{
+		ns: Namespace{Base: "koda-ns"},
+		spec: RuntimeSpec{
+			ComposeFiles: []string{"/nonexistent/file.yml"},
+		},
+	}
+	// Calling docker compose will fail (no docker), but we confirm the
+	// function does NOT short-circuit — it must attempt the compose call.
+	err := svc.StartCustomServices(context.Background(), "/tmp/plugin")
+	if err == nil {
+		t.Fatal("expected docker compose to fail on a nonexistent file, but got nil")
 	}
 }
 

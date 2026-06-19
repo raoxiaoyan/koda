@@ -116,6 +116,19 @@ func (e *Environment) Up(ctx context.Context, projectPath string) error {
 		log.Success("PostgreSQL is ready")
 	}
 
+	// Redis
+	if e.spec.Redis {
+		log.Step("Starting Redis (%s)", e.kv.RedisImage())
+		if err := e.startRedis(ctx); err != nil {
+			return fmt.Errorf("redis: %w", err)
+		}
+		log.Step("Waiting for Redis (timeout: %s)", e.timeout)
+		if err := WaitForContainer(ctx, e.cli, e.ns.ContainerName("redis"), e.timeout); err != nil {
+			return fmt.Errorf("redis health: %w", err)
+		}
+		log.Success("Redis is ready")
+	}
+
 	if err := e.startCustomServices(ctx, projectPath); err != nil {
 		return fmt.Errorf("custom services: %w", err)
 	}
